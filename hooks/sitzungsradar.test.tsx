@@ -6,6 +6,7 @@ import {
   abschnittVon,
   dauer,
   ersterSatz,
+  hintergrundVon,
   kopfVon,
   lageVon,
   ordnen,
@@ -455,4 +456,126 @@ test('Aufgabenliste, Schritt und Abschnittszeilen', () => {
   expect(abschnittVon(fertig, 60)).toEqual(['  Abschnitt: Umsetzung · Stand: Seite ist live.'])
   expect(abschnittVon({ ...h, stand: 'Seite ist live.' }, 60)).toEqual(['  Abschnitt: Umsetzung · Schritt 2/4: Tests'])
   expect(abschnittVon(schlag({ id: 'z', projekt: 'P', stand: 'Nur Stand.' }), 60)).toEqual(['  Stand: Nur Stand.'])
+})
+
+test('Hintergrund: was nach dem Zug weiterläuft, und wie es sich zeigt (seit 0.2.5)', () => {
+  expect(hintergrundVon()).toBe(undefined)
+  expect(hintergrundVon([], [])).toBe(undefined)
+  expect(hintergrundVon([{ type: 'shell', description: 'Tests laufen' }])).toEqual({ text: 'Tests laufen', anzahl: 1 })
+  // Ohne Beschreibung der Name, dann die Art; Weckrufe zählen mit.
+  expect(
+    hintergrundVon([{ type: 'subagent', description: '', agent_type: 'Explore' }, { type: 'shell', description: 'x' }], [
+      { recurring: false },
+    ]),
+  ).toEqual({ text: 'Explore', anzahl: 3 })
+  expect(hintergrundVon([{ type: 'workflow', description: '' }])).toEqual({ text: 'workflow', anzahl: 1 })
+  expect(hintergrundVon([], [{ recurring: false }])).toEqual({ text: 'Weckruf geplant', anzahl: 1 })
+  expect(hintergrundVon([], [{ recurring: false }, { recurring: true }])).toEqual({
+    text: 'wiederkehrender Weckruf',
+    anzahl: 2,
+  })
+  // Die Kürzungsmarke der Engine fällt weg, der Text bleibt einzeilig und kurz.
+  expect(hintergrundVon([{ type: 'shell', description: 'Bau\n  läuft... [+12 chars]' }])?.text).toBe('Bau läuft')
+  expect(hintergrundVon([{ type: 'shell', description: 'x'.repeat(300) }])?.text).toHaveLength(80)
+
+  const b = schlag({ id: 'b', projekt: 'P', statusSeit: JETZT - 60_000, hintergrund: { text: 'Tests laufen', anzahl: 2 } })
+  expect(lageVon(b, JETZT, 900_000)).toBe('hintergrund')
+  expect(zustandVon(b, 'hintergrund', JETZT)).toBe('läuft im Hintergrund seit 1 min · Tests laufen +1')
+  // Nach der Ruhezeit ist es ruhig, mit dem Hinweis dahinter.
+  const still = { ...b, statusSeit: JETZT - 1_200_000 }
+  expect(lageVon(still, JETZT, 900_000)).toBe('ruhig')
+  expect(zustandVon(still, 'ruhig', JETZT)).toBe('ruhig seit 20 min · im Hintergrund: Tests laufen +1')
+  // Arbeitet die Sitzung, zählt nur das.
+  expect(lageVon({ ...b, status: 'arbeitet' }, JETZT, 900_000)).toBe('arbeitet')
+
+  const zeilen = ordnen([b, schlag({ id: 'w', projekt: 'W' }), schlag({ id: 'a', projekt: 'A', status: 'arbeitet' })], JETZT, 900_000)
+  expect(zeilen.map(z => z.h.id)).toEqual(['w', 'a', 'b'])
+  expect(kopfVon(zeilen)).toBe('3 Sitzungen · 1 wartet · 1 arbeitet · 1 im Hintergrund')
+})
+
+test('das Panel zeigt ◐ für eine Sitzung, die auf ihren Hintergrund wartet', async ($, on) => {
+  welt(on, {
+    [`${ORDNER}/a.json`]: datei(
+      schlag({ id: 'a', projekt: 'shop-relaunch', hintergrund: { text: 'npm test', anzahl: 1 } }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 1 wartet · 1 im Hintergrund')
+    expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('◐ shop-relaunch')
+    expect((await ui.find({ type: 'Text', text: /Hintergrund seit/ }))?.text).toBe(
+      '  läuft im Hintergrund seit 1 min · npm test',
+    )
+    await ui.unmount()
+  }
+})
+
+test('das Stop-Signal setzt den Hintergrund, in beiden Reihenfolgen, und ein Abschluss hebt ihn auf', async ($, on) => {
+  const { dateien } = welt(on, {})
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('classic.Stop', () => ({}))
+  on('tool.call', () => ({ result: {} }))
+  on('session.end', () => ({ sessionId: 'eigen' }))
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const TESTS = [{ id: 'b1', type: 'shell', status: 'running', description: 'Tests laufen' }]
+  const stop = (aufgaben = TESTS, agent_id?: string) =>
+    $.classic.Stop({ stop_hook_active: false, background_tasks: aufgaben, session_crons: [], ...(agent_id ? { agent_id } : {}) })
+  const ende = (turnId: string) =>
+    $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+
+  // Stop vor turn.complete.
+  await $.turn.start({ text: 'Bau die Seite', turnId: 't1' })
+  await stop()
+  await ende('t1')
+  let eigen = eigenVon(dateien)
+  expect(eigen.status).toBe('wartet')
+  expect(eigen.hintergrund).toEqual({ text: 'Tests laufen', anzahl: 1 })
+  expect(lageVon(eigen, JETZT, 900_000)).toBe('hintergrund')
+
+  // Die Aufgabe ist fertig und weckt die Sitzung: neuer Zug, der Hintergrund ist weg, der Auftrag bleibt.
+  await $.turn.start({ text: '<task-notification>fertig</task-notification>', turnId: 't2' })
+  eigen = eigenVon(dateien)
+  expect(eigen.hintergrund).toBe(undefined)
+  expect(eigen.status).toBe('arbeitet')
+  expect(eigen.auftrag).toBe('Bau die Seite')
+
+  // turn.complete vor Stop.
+  await ende('t2')
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('wartet')
+  await stop()
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('hintergrund')
+
+  // Ein Stop ohne laufende Arbeit: die Sitzung wartet auf dich.
+  await $.turn.start({ text: 'Noch etwas', turnId: 't3' })
+  await stop([])
+  await ende('t3')
+  expect(eigenVon(dateien).hintergrund).toBe(undefined)
+
+  // Der Stop eines Subagenten zählt nicht für die Sitzung.
+  await stop(TESTS, 'agent-1')
+  expect(eigenVon(dateien).hintergrund).toBe(undefined)
+
+  // Mit Abschluss im Zug ist der Prozess fertig: ○, auch wenn noch etwas läuft.
+  await $.turn.start({ text: 'Und fertig', turnId: 't4' })
+  await $.tool.call({ tool: ABSCHLUSS, recap: 'Fertig. Nichts committet.', tool_use_id: 'toolu_9' } as never)
+  await stop()
+  await ende('t4')
+  eigen = eigenVon(dateien)
+  expect(eigen.hintergrund).toBe(undefined)
+  expect(lageVon(eigen, JETZT, 900_000)).toBe('wartet')
+
+  // Der nächste Zug ohne Abschluss gilt wieder für sich.
+  await $.turn.start({ text: 'Starte den Build', turnId: 't5' })
+  await stop()
+  await ende('t5')
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('hintergrund')
+
+  // Sitzungsende: der Herzschlag trägt keinen Hintergrund mehr.
+  await $.session.end({ reason: 'other', sessionId: 'eigen', resume: { id: 'eigen' } })
+  eigen = eigenVon(dateien)
+  expect(eigen.status).toBe('beendet')
+  expect(eigen.hintergrund).toBe(undefined)
 })

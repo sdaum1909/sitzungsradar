@@ -18,6 +18,11 @@ export type Herzschlag = {
   werkzeug?: { name: string; seit: number; anzahl: number }
   /** Das Werkzeug, das am längsten auf deine Freigabe wartet (seit 0.2.4). */
   freigabe?: { name: string; seit: number }
+  /**
+   * Der Zug ist ohne Abschluss zu Ende, und die Sitzung wartet auf eigene Arbeit im Hintergrund
+   * (Befehl, Subagent, Workflow, Weckruf), die sie wieder weckt (seit 0.2.5).
+   */
+  hintergrund?: { text: string; anzahl: number }
   /** Anfang der letzten Eingabe. */
   auftrag?: string
   oberflaeche?: string
