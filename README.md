@@ -21,7 +21,7 @@ Ohne Kosten, ohne Konto, Quelltext offen unter MIT-Lizenz. Ein Werkzeug von
 
 ```
 Sitzungsradar
-4 Sitzungen · 1 braucht dich · 1 wartet · 1 arbeitet
+5 Sitzungen · 1 braucht dich · 1 wartet · 1 arbeitet · 1 im Hintergrund
 
 ◆ Anmeldeseite bauen                              [ Öffnen ]
   fragt dich (AskUserQuestion) · shop-relaunch › login · opus-5-5
@@ -35,6 +35,9 @@ Sitzungsradar
 ○ Blog-Layout  (diese Sitzung)
   wartet auf dich seit 2 min · website › blog · opus-5-5
   Abschnitt: Feinschliff · Stand: Das neue Layout ist online.
+
+◐ Datenimport                                     [ Öffnen ]
+  läuft im Hintergrund seit 4 min · Testlauf Import · kundendaten › import · sonnet-5-5
 
 · notizen
   ruhig seit 40 min · haiku-5-5
@@ -57,6 +60,7 @@ Jeder Eintrag zeigt:
 |---|---|
 | ◆ | Die Sitzung braucht dich: eine Frage an dich, eine offene Freigabe, oder ein Werkzeug läuft seit über einer Minute |
 | ● | Claude arbeitet, mit dem Werkzeug, das gerade läuft |
+| ◐ | Läuft im Hintergrund weiter: Der Zug ist zu Ende, aber ein Befehl, ein Subagent oder ein geplanter Weckruf der Sitzung läuft noch, und sie meldet sich danach selbst. Du bist noch nicht dran |
 | ○ | Fertig, wartet auf deine nächste Eingabe |
 | · | Wartet schon lange (blass) |
 
@@ -187,12 +191,17 @@ Name, Kapitel, Schritt und Stand liest jede Sitzung aus ihrem eigenen Protokoll,
 und danach nur die neuen Zeilen. Wechselt sie das Kapitel oder hakt einen Schritt ab, steht das sofort
 in ihrer Datei.
 
+Ob nach einem Zug noch etwas im Hintergrund läuft, sagt Claude Code selbst: Am Ende jedes Zugs nennt es
+die laufenden Hintergrundaufgaben und geplanten Weckrufe der Sitzung. Das Radar übernimmt davon nur
+die Beschreibung der ersten Aufgabe und die Anzahl.
+
 ## Datenschutz
 
 Alles bleibt auf deinem Rechner. Das Sitzungsradar sendet nichts ins Netz und ruft kein Modell auf;
 das Manifest gibt ihm keinen einzigen Netzwerk-Host frei (`"network": { "hosts": [] }`).
 In den Dateien stehen Projektname, Ordner, Name des Worktrees, Modell, Oberfläche (etwa Terminal oder Desktop-App),
-Zustand, das laufende Werkzeug und ob es auf deine Freigabe wartet, der Name der Sitzung,
+Zustand, das laufende Werkzeug und ob es auf deine Freigabe wartet, die Beschreibung der Arbeit, die im
+Hintergrund weiterläuft, der Name der Sitzung,
 ihr Kapitel, Schritt und Stand (je höchstens 80 Zeichen), die Kennung für den Sprung und, wenn du es
 nicht abschaltest, die ersten 140 Zeichen deiner letzten Eingabe. Schalte „Letzten Auftrag zeigen“
 aus, wenn du das nicht willst; dann schreibt das Radar die Eingabe auch nicht mehr in die Datei.
@@ -212,6 +221,11 @@ Das ganze Verhalten steht in [`hooks/register.tsx`](hooks/register.tsx).
 - Eine offene Freigabe zeigt das Radar drei Sekunden, nachdem Claude Code sie dir vorgelegt hat. Fragt
   ein Werkzeug selbst nach, ohne Freigabe von Claude Code, schließt das Radar darauf erst, wenn es länger
   als eine Minute läuft. Ein langer Testlauf zeigt darum ebenfalls ◆.
+- ◐ zeigt das Radar nur, wenn der Zug ohne Abschluss-Zusammenfassung endet. Endet er mit einer, gilt der
+  Prozess als fertig, und du siehst ○, auch wenn noch etwas läuft.
+- Stoppst du eine Hintergrundaufgabe von Hand und die Sitzung meldet sich danach nicht, bleibt ◐ stehen, bis
+  die Sitzung nach der Ruhezeit blass wird. Ein dauerhaft laufender Prozess, etwa ein Entwicklungsserver,
+  hält ◐ ebenso. Wartet die Hintergrundaufgabe selbst auf dich (etwa auf Touch ID), sieht das Radar das nicht.
 - Sitzungen ohne Sitzungsradar sieht das Panel nicht.
 - Der Knopf „Öffnen“ springt nur in Sitzungen der Claude-Desktop-App. Geprüft auf macOS; unter Windows
   ist der Weg eingebaut, aber noch nicht getestet.
@@ -233,7 +247,8 @@ Das ganze Verhalten steht in [`hooks/register.tsx`](hooks/register.tsx).
 
 **Sitzungsradar** ("session radar") is a free, open-source (MIT) plugin for Claude Code. It adds a panel
 that lists every running Claude Code session across all your projects: its name, the chapter and
-task-list step it is working on, and whether it is working (●), waiting for you (○), needs you (◆: a
+task-list step it is working on, and whether it is working (●), waiting on its own background work
+such as a command, subagent or scheduled wake-up (◐), waiting for you (○), needs you (◆: a
 question, a pending permission prompt, or a tool running for over a minute) or idle (·). An **Öffnen**
 ("open") button jumps straight into that session in the Claude desktop app. Everything stays on your
 machine: no network access, no model calls. The interface is in German.
@@ -250,7 +265,7 @@ Keep that folder: Claude Code loads the plugin from it on every start.
 
 **What it reads, writes and runs.** Each session writes one small JSON status file to
 `~/.claude/sitzungsradar/`: project name, working folder, worktree name, model, surface (such as
-terminal or desktop app), state, the running tool, the session's title, chapter, step and status line, the desktop session
+terminal or desktop app), state, the running tool, a short description of background work, the session's title, chapter, step and status line, the desktop session
 ID, and, unless you turn it off, the first 140 characters of your last prompt. It reads its own session
 transcript for title, chapter and step, and the environment variables `HOME` and
 `CLAUDE_CODE_HOST_SESSION_ID`. It runs two commands: `rm -- <file>` to delete its own status files of
