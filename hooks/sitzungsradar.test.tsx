@@ -14,6 +14,7 @@ import {
   schrittVon,
   spurWeiter,
   type Spur,
+  zustandVon,
 } from './register'
 
 const JETZT = 1_800_000_000_000
@@ -183,6 +184,44 @@ test('ein laufendes Werkzeug steht im eigenen Herzschlag, bis es fertig ist', as
   expect(danach.werkzeug).toBe(undefined)
 })
 
+test('eine Freigabe steht im Herzschlag, solange gefragt wird, und geht mit dem Ja', async ($, on) => {
+  const { dateien } = welt(on, {})
+  let gefragt: Herzschlag | undefined
+  let beimLauf: Herzschlag | undefined
+  // Unter dem Mod: Die Prüfung sagt „fragen“, ein Hook antwortet Ja, dann läuft das Werkzeug.
+  on('tool.check', () => ({ decision: 'ask' as const }))
+  on('classic.PermissionRequest', async () => {
+    await bis(() => eigenVon(dateien).freigabe !== undefined)
+    gefragt = eigenVon(dateien)
+    return { decision: { behavior: 'allow' as const } }
+  })
+  on('tool.run', async () => {
+    await bis(() => eigenVon(dateien).freigabe === undefined)
+    beimLauf = eigenVon(dateien)
+    return { result: {} }
+  })
+
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  expect(gefragt?.freigabe?.name).toBe('Bash')
+  expect(gefragt?.freigabe?.seit).toBe(JETZT)
+  expect(beimLauf?.freigabe).toBe(undefined)
+  expect(beimLauf?.werkzeug?.name).toBe('Bash')
+  expect(eigenVon(dateien).freigabe).toBe(undefined)
+})
+
+test('eine Prüfung ohne Aufruf meldet keine Freigabe', async ($, on) => {
+  const { dateien } = welt(on, {})
+  on('tool.check', () => ({ decision: 'ask' as const }))
+
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  const r = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+
+  expect(r.decision).toBe('ask')
+  expect(eigenVon(dateien).freigabe).toBe(undefined)
+})
+
 test('ohne Auftrag in den Einstellungen bleibt die Eingabe verborgen', { options: { zeige_auftrag: false } }, async ($, on) => {
   welt(on, {
     [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'shop-relaunch', auftrag: 'Geheimer Auftrag' })),
@@ -228,6 +267,17 @@ test('Projektname, Dauer und Lage', () => {
   expect(lageVon({ ...h, werkzeug: { name: 'AskUserQuestion', seit: JETZT, anzahl: 1 } }, JETZT, 900_000)).toBe('frage')
   expect(lageVon({ ...h, werkzeug: { name: 'Bash', seit: JETZT - 90_000, anzahl: 1 } }, JETZT, 900_000)).toBe('freigabe')
   expect(lageVon({ ...h, status: 'wartet', statusSeit: JETZT - 1_000_000 }, JETZT, 900_000)).toBe('ruhig')
+
+  // Gemeldete Freigabe (seit 0.2.4): nach kurzer Frist ◆, lange vor der Minute.
+  const bash = { werkzeug: { name: 'Bash', seit: JETZT - 6_000, anzahl: 1 } }
+  expect(lageVon({ ...h, ...bash, freigabe: { name: 'Bash', seit: JETZT - 1_000 } }, JETZT, 900_000)).toBe('arbeitet')
+  const offen = { ...h, ...bash, freigabe: { name: 'Bash', seit: JETZT - 5_000 } }
+  expect(lageVon(offen, JETZT, 900_000)).toBe('freigabe')
+  expect(zustandVon(offen, 'freigabe', JETZT)).toBe('wartet auf deine Freigabe seit 5 s · Bash')
+  expect(lageVon({ ...offen, status: 'wartet' }, JETZT, 900_000)).toBe('wartet')
+  // Ohne Signal bleibt die alte Regel: über eine Minute heißt vermutlich Freigabe.
+  const lang = { ...h, werkzeug: { name: 'Bash', seit: JETZT - 90_000, anzahl: 1 } }
+  expect(zustandVon(lang, 'freigabe', JETZT)).toBe('Bash läuft seit 1 min · Freigabe?')
 
   const zeilen = ordnen(
     [

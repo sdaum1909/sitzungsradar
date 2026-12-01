@@ -14,8 +14,16 @@ const TAKT_SCHREIBEN_MS = 20_000
 const TAKT_LESEN_MS = 5_000
 /** Ohne Herzschlag so lange gilt eine Sitzung als weg. */
 const WEG_NACH_MS = 3 * 60_000
-/** Läuft das jüngste Werkzeug so lange, wartet es vermutlich auf eine Freigabe. */
+/**
+ * Ersatz für Sitzungen ohne Freigabe-Signal (vor 0.2.4) und für Werkzeuge, die selbst
+ * nachfragen: Läuft das jüngste Werkzeug so lange, wartet es vermutlich auf eine Freigabe.
+ */
 const FREIGABE_AB_MS = 60_000
+/**
+ * Ab dann zeigt eine gemeldete Freigabe ◆. Im Auto-Modus entscheidet erst der Klassifikator;
+ * die kurze Frist hält das Zeichen still, solange er entscheidet.
+ */
+export const FREIGABE_SIGNAL_AB_MS = 3_000
 const AUFRAEUMEN_NACH_MS = 24 * 60 * 60_000
 const AUFRAEUMEN_TAKT_MS = 60_000
 /** Ein Herzschlag ist ein paar hundert Bytes; was größer ist, stammt nicht vom Radar. */
@@ -103,9 +111,14 @@ const werkzeugName = (t: string) => (t.startsWith('mcp__') ? t.split('__').pop()
 
 const modellKurz = (m?: string) => (m ? m.replace(/^claude-/, '').replace(/\[.*\]$/, '') : '')
 
+/** Die gemeldete Freigabe, wenn sie lange genug offen ist, um dich zu brauchen. */
+const offeneFreigabe = (h: Herzschlag, jetzt: number) =>
+  h.status === 'arbeitet' && h.freigabe && jetzt - h.freigabe.seit >= FREIGABE_SIGNAL_AB_MS ? h.freigabe : undefined
+
 export const lageVon = (h: Herzschlag, jetzt: number, ruhigAbMs: number): Lage => {
   if (h.status === 'arbeitet') {
     if (h.werkzeug && FRAGT_DICH.has(h.werkzeug.name)) return 'frage'
+    if (offeneFreigabe(h, jetzt)) return 'freigabe'
     if (h.werkzeug && jetzt - h.werkzeug.seit >= FREIGABE_AB_MS) return 'freigabe'
     return 'arbeitet'
   }
@@ -271,8 +284,12 @@ export const zustandVon = (h: Herzschlag, lage: Lage, jetzt: number) => {
   switch (lage) {
     case 'frage':
       return `fragt dich (${w?.name})`
-    case 'freigabe':
-      return `${w?.name} läuft seit ${dauer(jetzt - (w?.seit ?? jetzt))} · Freigabe?`
+    case 'freigabe': {
+      const f = offeneFreigabe(h, jetzt)
+      return f
+        ? `wartet auf deine Freigabe seit ${dauer(jetzt - f.seit)} · ${f.name}`
+        : `${w?.name} läuft seit ${dauer(jetzt - (w?.seit ?? jetzt))} · Freigabe?`
+    }
     case 'arbeitet':
       return `arbeitet seit ${dauer(jetzt - h.statusSeit)}${w ? ` · ${w.name}${w.anzahl > 1 ? ` +${w.anzahl - 1}` : ''}` : ''}`
     case 'wartet':
@@ -296,7 +313,8 @@ export const kopfVon = (zeilen: readonly { lage: Lage }[]) => {
 
 // Zustand dieser Sitzung. Ein Neuladen des Mods setzt ihn zurück; register() setzt ihn ebenfalls.
 let cfg: Einstellungen = { zeigeAuftrag: true, ruhigAbMs: 15 * 60_000, beimStartOeffnen: true, ordner: '' }
-const laufend = new Map<string, { name: string; seit: number }>()
+/** Laufende Werkzeuge; `freigabeSeit`, solange eines auf eine Freigabe wartet. */
+const laufend = new Map<string, { name: string; seit: number; freigabeSeit?: number }>()
 let ordnerPfad: string | undefined
 let eigene: Herzschlag | undefined
 let schreibTakt: Timer | undefined
@@ -438,6 +456,22 @@ const werkzeugJetzt = () => {
   return neu && { name: neu.name, seit: neu.seit, anzahl: laufend.size }
 }
 
+/** Das Werkzeug, das am längsten auf eine Freigabe wartet. */
+const freigabeJetzt = () => {
+  let alt: { name: string; seit: number } | undefined
+  for (const w of laufend.values())
+    if (w.freigabeSeit !== undefined && (!alt || w.freigabeSeit < alt.seit)) alt = { name: w.name, seit: w.freigabeSeit }
+  return alt
+}
+
+/** Merkt, ob ein laufendes Werkzeug auf eine Freigabe wartet, und schreibt nur bei einem Wechsel. */
+async function freigabeMerken($: Api, id: string | undefined, wartet: boolean) {
+  const w = id === undefined ? undefined : laufend.get(id)
+  if (!w || (w.freigabeSeit !== undefined) === wartet) return
+  w.freigabeSeit = wartet ? await $.clock.now() : undefined
+  void schreiben($)
+}
+
 async function anfangen($: Api, id: string, jetzt: number): Promise<Herzschlag> {
   const [ordner, repo, modell, oberflaeche, host] = await Promise.all([
     $.session.cwd(),
@@ -483,6 +517,7 @@ async function schreibenJetzt($: Api, aenderung: Partial<Herzschlag>) {
     schritt: schrittVon(spur.plan),
     stand: spur.stand,
     werkzeug: werkzeugJetzt(),
+    freigabe: freigabeJetzt(),
     zuletzt: jetzt,
   }
   if (aenderung.status && aenderung.status !== vorher) eigene.statusSeit = jetzt
@@ -677,6 +712,27 @@ export const register: Register = (on, options) => {
       await schreiben($)
     }
   })
+
+  // Freigabe: Das Radar beobachtet nur, es entscheidet nichts. `tool.check` sagt, dass der Aufruf
+  // gefragt werden muss; im Auto-Modus entscheidet danach erst der Klassifikator (`tool.judge`),
+  // und `tool.run` heißt: freigegeben. Abfragen ohne tool_use_id betreffen keinen Aufruf.
+  on('tool.check', async ($, e, next) => {
+    const r = await next(e)
+    if (e.tool_use_id && r.decision === 'ask') await freigabeMerken($, e.tool_use_id, true).catch(() => {})
+    return r
+  }).catch(($, e, next) => next(e))
+
+  on('tool.judge', async ($, e, next) => {
+    await freigabeMerken($, e.tool_use_id, false).catch(() => {})
+    const r = await next(e)
+    if (r.decision === 'ask') await freigabeMerken($, e.tool_use_id, true).catch(() => {})
+    return r
+  }).catch(($, e, next) => next(e))
+
+  on('tool.run', async ($, e, next) => {
+    if (e.tool_use_id) await freigabeMerken($, e.tool_use_id, false).catch(() => {})
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('session.end', async ($, e, next) => {
     kette = kette.then(() => abschliessen($)).catch(() => {})

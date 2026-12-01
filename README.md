@@ -55,7 +55,7 @@ Jeder Eintrag zeigt:
 
 | Zeichen | Bedeutung |
 |---|---|
-| ◆ | Die Sitzung braucht dich: eine Frage an dich, oder ein Werkzeug läuft seit über einer Minute (meist eine offene Freigabe) |
+| ◆ | Die Sitzung braucht dich: eine Frage an dich, eine offene Freigabe, oder ein Werkzeug läuft seit über einer Minute |
 | ● | Claude arbeitet, mit dem Werkzeug, das gerade läuft |
 | ○ | Fertig, wartet auf deine nächste Eingabe |
 | · | Wartet schon lange (blass) |
@@ -192,7 +192,7 @@ in ihrer Datei.
 Alles bleibt auf deinem Rechner. Das Sitzungsradar sendet nichts ins Netz und ruft kein Modell auf;
 das Manifest gibt ihm keinen einzigen Netzwerk-Host frei (`"network": { "hosts": [] }`).
 In den Dateien stehen Projektname, Ordner, Name des Worktrees, Modell, Oberfläche (etwa Terminal oder Desktop-App),
-Zustand, das laufende Werkzeug, der Name der Sitzung,
+Zustand, das laufende Werkzeug und ob es auf deine Freigabe wartet, der Name der Sitzung,
 ihr Kapitel, Schritt und Stand (je höchstens 80 Zeichen), die Kennung für den Sprung und, wenn du es
 nicht abschaltest, die ersten 140 Zeichen deiner letzten Eingabe. Schalte „Letzten Auftrag zeigen“
 aus, wenn du das nicht willst; dann schreibt das Radar die Eingabe auch nicht mehr in die Datei.
@@ -209,8 +209,9 @@ Das ganze Verhalten steht in [`hooks/register.tsx`](hooks/register.tsx).
 
 ## Grenzen
 
-- Eine offene Freigabe meldet Claude Code nicht eigens. Das Radar schließt darauf, wenn ein Werkzeug
-  länger als eine Minute läuft. Ein langer Testlauf zeigt darum ebenfalls ◆.
+- Eine offene Freigabe zeigt das Radar drei Sekunden, nachdem Claude Code sie dir vorgelegt hat. Fragt
+  ein Werkzeug selbst nach, ohne Freigabe von Claude Code, schließt das Radar darauf erst, wenn es länger
+  als eine Minute läuft. Ein langer Testlauf zeigt darum ebenfalls ◆.
 - Sitzungen ohne Sitzungsradar sieht das Panel nicht.
 - Der Knopf „Öffnen“ springt nur in Sitzungen der Claude-Desktop-App. Geprüft auf macOS; unter Windows
   ist der Weg eingebaut, aber noch nicht getestet.
@@ -233,7 +234,7 @@ Das ganze Verhalten steht in [`hooks/register.tsx`](hooks/register.tsx).
 **Sitzungsradar** ("session radar") is a free, open-source (MIT) plugin for Claude Code. It adds a panel
 that lists every running Claude Code session across all your projects: its name, the chapter and
 task-list step it is working on, and whether it is working (●), waiting for you (○), needs you (◆: a
-question, or a tool running for over a minute, usually a pending permission) or idle (·). An **Öffnen**
+question, a pending permission prompt, or a tool running for over a minute) or idle (·). An **Öffnen**
 ("open") button jumps straight into that session in the Claude desktop app. Everything stays on your
 machine: no network access, no model calls. The interface is in German.
 

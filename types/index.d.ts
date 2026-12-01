@@ -16,6 +16,8 @@ export type Herzschlag = {
   zuletzt: number
   /** Das älteste gerade laufende Werkzeug, und wie viele laufen. */
   werkzeug?: { name: string; seit: number; anzahl: number }
+  /** Das Werkzeug, das am längsten auf deine Freigabe wartet (seit 0.2.4). */
+  freigabe?: { name: string; seit: number }
   /** Anfang der letzten Eingabe. */
   auftrag?: string
   oberflaeche?: string
