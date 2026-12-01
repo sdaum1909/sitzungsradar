@@ -4,6 +4,23 @@ Alle nennenswerten Änderungen am Sitzungsradar. Die Versionsnummern folgen
 [Semantic Versioning](https://semver.org/lang/de/); die Fassung im Manifest
 (`.claude-plugin/plugin.json`) und der Git-Tag stimmen immer überein.
 
+## [0.2.4] – 2026-12-01
+
+### Verbessert
+- ◆ erscheint, sobald Claude Code dir eine Freigabe vorlegt, nach drei Sekunden statt erst nach einer
+  Minute. Bisher schloss das Radar nur aus einem Werkzeug, das länger als eine Minute lief, auf eine
+  offene Freigabe. Wer schneller antwortete, sah ◆ nie. Die Zeile sagt jetzt „wartet auf deine
+  Freigabe seit … · <Werkzeug>“.
+- Das Radar liest dafür, was Claude Code ohnehin prüft (`tool.check`, im Auto-Modus `tool.judge`,
+  danach `tool.run`). Es entscheidet nichts und ändert kein Urteil. Die drei Sekunden halten das
+  Zeichen still, solange im Auto-Modus noch der Klassifikator entscheidet.
+- Die Minuten-Regel bleibt als Rückfall: für Werkzeuge, die selbst nachfragen, und für Sitzungen,
+  die noch eine ältere Fassung laden.
+
+### Intern
+- Herzschlag-Feld `freigabe` (`{ name, seit }`), solange ein Werkzeug auf deine Freigabe wartet.
+  Ältere Panels übergehen es.
+
 ## [0.2.3] – 2026-11-28
 
 ### Behoben
@@ -60,6 +77,7 @@ Am Code des Plugins hat sich nichts geändert.
 - Kurzzeile in der Statusleiste und Befehl `/sitzungsradar`.
 - Vier Einstellungen: letzten Auftrag zeigen, ruhig ab (Minuten), Panel beim Start öffnen, Ordner.
 
+[0.2.4]: https://github.com/sdaum1909/sitzungsradar/releases/tag/v0.2.4
 [0.2.3]: https://github.com/sdaum1909/sitzungsradar/releases/tag/v0.2.3
 [0.2.2]: https://github.com/sdaum1909/sitzungsradar/releases/tag/v0.2.2
 [0.2.1]: https://github.com/sdaum1909/sitzungsradar/releases/tag/v0.2.1
