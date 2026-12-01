@@ -6,7 +6,7 @@ import type { FsEntry, Hook, PluginOptions, Register, Timer } from 'claude-code'
 import type { Herzschlag, Radar } from '../types'
 
 type Api = Parameters<Hook<'session.start'>>[0]
-type Lage = 'frage' | 'freigabe' | 'arbeitet' | 'wartet' | 'ruhig'
+type Lage = 'frage' | 'freigabe' | 'arbeitet' | 'hintergrund' | 'wartet' | 'ruhig'
 
 const PANE = 'sitzungsradar'
 const TITEL = 'Sitzungsradar'
@@ -122,18 +122,54 @@ export const lageVon = (h: Herzschlag, jetzt: number, ruhigAbMs: number): Lage =
     if (h.werkzeug && jetzt - h.werkzeug.seit >= FREIGABE_AB_MS) return 'freigabe'
     return 'arbeitet'
   }
-  return jetzt - h.statusSeit >= ruhigAbMs ? 'ruhig' : 'wartet'
+  if (jetzt - h.statusSeit >= ruhigAbMs) return 'ruhig'
+  return h.hintergrund ? 'hintergrund' : 'wartet'
 }
 
-const RANG: Record<Lage, number> = { frage: 0, freigabe: 1, wartet: 2, arbeitet: 3, ruhig: 4 }
-const ZEICHEN: Record<Lage, string> = { frage: '◆', freigabe: '◆', arbeitet: '●', wartet: '○', ruhig: '·' }
+const RANG: Record<Lage, number> = { frage: 0, freigabe: 1, wartet: 2, arbeitet: 3, hintergrund: 4, ruhig: 5 }
+const ZEICHEN: Record<Lage, string> = {
+  frage: '◆',
+  freigabe: '◆',
+  arbeitet: '●',
+  hintergrund: '◐',
+  wartet: '○',
+  ruhig: '·',
+}
 const FARBE: Record<Lage, string | undefined> = {
   frage: 'permission',
   freigabe: 'permission',
   arbeitet: 'success',
+  hintergrund: 'success',
   wartet: 'warning',
   ruhig: undefined,
 }
+
+/** Was das Stop-Signal über laufende Arbeit im Hintergrund meldet (nur die Felder, die das Radar braucht). */
+type Aufgabe = { type: string; description: string; name?: string; agent_type?: string }
+type Weckruf = { recurring: boolean }
+
+/**
+ * Hintergrund aus dem Stop-Signal: die erste Aufgabe mit ihrer Beschreibung, sonst der Weckruf.
+ * Befehlszeilen bleiben draußen; sie können Geheimnisse tragen.
+ */
+export const hintergrundVon = (
+  aufgaben: readonly Aufgabe[] = [],
+  weckrufe: readonly Weckruf[] = [],
+): Herzschlag['hintergrund'] => {
+  const anzahl = aufgaben.length + weckrufe.length
+  if (anzahl === 0) return undefined
+  const erste = aufgaben[0]
+  const roh = erste
+    ? erste.description || erste.name || erste.agent_type || erste.type
+    : weckrufe.some(w => w.recurring)
+      ? 'wiederkehrender Weckruf'
+      : 'Weckruf geplant'
+  const text = einzeilig(roh.replace(/\.\.\. \[\+\d+ chars\]$/, '')) || 'Aufgabe'
+  return { text: kuerzen(text, TEXT_LAENGE), anzahl }
+}
+
+const hintergrundText = (b: NonNullable<Herzschlag['hintergrund']>) =>
+  `${b.text}${b.anzahl > 1 ? ` +${b.anzahl - 1}` : ''}`
 
 export const ordnen = (liste: readonly Herzschlag[], jetzt: number, ruhigAbMs: number) =>
   liste
@@ -292,10 +328,12 @@ export const zustandVon = (h: Herzschlag, lage: Lage, jetzt: number) => {
     }
     case 'arbeitet':
       return `arbeitet seit ${dauer(jetzt - h.statusSeit)}${w ? ` · ${w.name}${w.anzahl > 1 ? ` +${w.anzahl - 1}` : ''}` : ''}`
+    case 'hintergrund':
+      return `läuft im Hintergrund seit ${dauer(jetzt - h.statusSeit)}${h.hintergrund ? ` · ${hintergrundText(h.hintergrund)}` : ''}`
     case 'wartet':
       return `wartet auf dich seit ${dauer(jetzt - h.statusSeit)}`
     case 'ruhig':
-      return `ruhig seit ${dauer(jetzt - h.statusSeit)}`
+      return `ruhig seit ${dauer(jetzt - h.statusSeit)}${h.hintergrund ? ` · im Hintergrund: ${hintergrundText(h.hintergrund)}` : ''}`
   }
 }
 
@@ -305,9 +343,11 @@ export const kopfVon = (zeilen: readonly { lage: Lage }[]) => {
   const dran = zahl(['frage', 'freigabe'])
   const wartet = zahl(['wartet'])
   const arbeitet = zahl(['arbeitet'])
+  const hinten = zahl(['hintergrund'])
   if (dran) teile.push(`${dran} ${dran === 1 ? 'braucht' : 'brauchen'} dich`)
   if (wartet) teile.push(`${wartet} ${wartet === 1 ? 'wartet' : 'warten'}`)
   if (arbeitet) teile.push(`${arbeitet} ${arbeitet === 1 ? 'arbeitet' : 'arbeiten'}`)
+  if (hinten) teile.push(`${hinten} im Hintergrund`)
   return teile.join(' · ')
 }
 
@@ -330,6 +370,10 @@ let spur: Spur = {}
 let protokoll: { pfad: string; bis: number } | undefined
 let protokollLaeuft: Promise<void> | undefined
 const gesehen = new Set<string>()
+/** Was nach dem letzten Zug im Hintergrund weiterläuft (aus dem Stop-Signal). */
+let hintergrund: Herzschlag['hintergrund']
+/** Der laufende Zug hat mit einem Abschluss geendet: dann ist nichts mehr offen, worauf er wartet. */
+let abschlussImZug = false
 
 function spurZuruecksetzen() {
   titel = undefined
@@ -518,6 +562,7 @@ async function schreibenJetzt($: Api, aenderung: Partial<Herzschlag>) {
     stand: spur.stand,
     werkzeug: werkzeugJetzt(),
     freigabe: freigabeJetzt(),
+    hintergrund,
     zuletzt: jetzt,
   }
   if (aenderung.status && aenderung.status !== vorher) eigene.statusSeit = jetzt
@@ -534,7 +579,7 @@ async function abschliessen($: Api) {
   const ordner = await ordnerHolen($)
   if (!ordner || !eigene) return
   const jetzt = await $.clock.now()
-  eigene = { ...eigene, status: 'beendet', werkzeug: undefined, zuletzt: jetzt }
+  eigene = { ...eigene, status: 'beendet', werkzeug: undefined, hintergrund: undefined, zuletzt: jetzt }
   await $.fs.write(dateiVon(ordner, eigene.id), JSON.stringify(eigene))
 }
 
@@ -632,6 +677,8 @@ export const register: Register = (on, options) => {
   stand = { liste: [], gelesen: 0 }
   zuletztAufgeraeumt = 0
   zaehler = 0
+  hintergrund = undefined
+  abschlussImZug = false
   spurZuruecksetzen()
 
   on('session.start', async ($, e, next) => {
@@ -682,6 +729,9 @@ export const register: Register = (on, options) => {
       }
       // Vom System gestartete Züge (Benachrichtigungen) behalten den letzten Auftrag.
       if (cfg.zeigeAuftrag && t && !t.startsWith('<')) aenderung.auftrag = kuerzen(t, AUFTRAG_LAENGE)
+      // Ein neuer Zug: was im Hintergrund lief, meldet das nächste Stop-Signal neu.
+      hintergrund = undefined
+      abschlussImZug = false
       await schreiben($, aenderung)
       void protokollLesen($)
     }
@@ -698,10 +748,22 @@ export const register: Register = (on, options) => {
     return ergebnis
   })
 
+  // Das Stop-Signal sagt, was nach dem Zug weiterläuft (Befehle, Subagenten, Workflows) und welche
+  // Weckrufe die Sitzung hat. Ohne Abschluss im Zug wartet die Sitzung darauf, nicht auf dich: ◐ statt ○.
+  // Die Reihenfolge zu turn.complete ist offen; beide Wege enden im selben Herzschlag.
+  on('classic.Stop', async ($, e, next) => {
+    if (!e.agent_id) {
+      hintergrund = abschlussImZug ? undefined : hintergrundVon(e.background_tasks, e.session_crons)
+      await schreiben($)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('tool.call', async ($, e, next) => {
     // Kapitel und Aufgabenliste sofort übernehmen, ohne aufs Protokoll zu warten.
     if (e.agentId === undefined && SPUR_WERKZEUGE.has(e.tool) && (!e.tool_use_id || merken(e.tool_use_id)))
       spur = spurWeiter(spur, e.tool, e as unknown as Record<string, unknown>)
+    if (e.agentId === undefined && e.tool === ABSCHLUSS) abschlussImZug = true
     const schluessel = e.tool_use_id || `w${++zaehler}`
     laufend.set(schluessel, { name: werkzeugName(e.tool), seit: await $.clock.now() })
     await schreiben($)
@@ -739,6 +801,8 @@ export const register: Register = (on, options) => {
     await kette
     if (e.reason === 'clear') {
       eigene = undefined
+      hintergrund = undefined
+      abschlussImZug = false
       spurZuruecksetzen()
     } else {
       schreibTakt?.cancel()

@@ -4,6 +4,23 @@ Alle nennenswerten Änderungen am Sitzungsradar. Die Versionsnummern folgen
 [Semantic Versioning](https://semver.org/lang/de/); die Fassung im Manifest
 (`.claude-plugin/plugin.json`) und der Git-Tag stimmen immer überein.
 
+## [0.2.5] – 2026-12-01
+
+### Neu
+- ◐ in Grün: Die Sitzung hat ihren Zug beendet, aber eigene Arbeit läuft im Hintergrund weiter
+  (ein Befehl, ein Subagent, ein Workflow oder ein geplanter Weckruf), und sie meldet sich danach
+  von selbst. Bisher stand dort ○, als wärst du schon dran. Die Zeile sagt „läuft im Hintergrund
+  seit … · <Aufgabe>“, bei mehreren Aufgaben mit „+N“. Der Kopf zählt sie als „im Hintergrund“.
+- Endet der Zug mit einer Abschluss-Zusammenfassung der Desktop-App, bleibt es bei ○: Dann ist der
+  Prozess fertig und der nächste Schritt deiner, auch wenn noch etwas läuft.
+- Nach der Ruhezeit (Standard 15 Minuten) wird ◐ blass wie jede ruhige Sitzung, mit dem Hinweis
+  „im Hintergrund: …“.
+
+### Intern
+- Herzschlag-Feld `hintergrund` (`{ text, anzahl }`) aus dem Stop-Signal von Claude Code
+  (`background_tasks`, `session_crons`). Das Radar übernimmt nur Beschreibung und Anzahl, nie eine
+  Befehlszeile. Ältere Panels übergehen das Feld und zeigen ○.
+
 ## [0.2.4] – 2026-12-01
 
 ### Verbessert
