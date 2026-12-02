@@ -53,12 +53,14 @@ const UEBERLAPPUNG = 64 * 1024
 const TEXT_LAENGE = 80
 const PLAN_MAX = 30
 const GESEHEN_MAX = 2000
+/** So weit liest der Start von hinten im Protokoll, um die letzte Antwort zu finden. */
+const ANTWORT_SUCHE = 1024 * 1024
 
 // Tag ändern, wenn sich die Felder von Radar ändern: ein älterer Wert wird dann verworfen.
 const radar = atom(
   { plugin: 'sitzungsradar', key: 'radar' } as const,
   { liste: [], gelesen: 0 },
-  { shape: 'radar-2' },
+  { shape: 'radar-3' },
 )
 
 type Einstellungen = {
@@ -115,14 +117,31 @@ const modellKurz = (m?: string) => (m ? m.replace(/^claude-/, '').replace(/\[.*\
 const offeneFreigabe = (h: Herzschlag, jetzt: number) =>
   h.status === 'arbeitet' && h.freigabe && jetzt - h.freigabe.seit >= FREIGABE_SIGNAL_AB_MS ? h.freigabe : undefined
 
-export const lageVon = (h: Herzschlag, jetzt: number, ruhigAbMs: number): Lage => {
+/** Von Hand ruhig gestellte Sitzungen: Kennung → ihr statusSeit beim Klick. */
+type Stumm = Readonly<Record<string, number>>
+
+/**
+ * Von Hand ruhig gestellt und noch nicht von selbst ruhig: Die Sitzung arbeitet nicht, und ihr
+ * Status hat sich seit dem Klick nicht geändert. Der nächste Zug hebt das auf.
+ */
+export const gestelltVon = (h: Herzschlag, jetzt: number, ruhigAbMs: number, stumm?: Stumm) => {
+  const seit = stumm?.[h.id]
+  return (
+    h.status !== 'arbeitet' &&
+    jetzt - h.statusSeit < ruhigAbMs &&
+    typeof seit === 'number' &&
+    h.statusSeit <= seit
+  )
+}
+
+export const lageVon = (h: Herzschlag, jetzt: number, ruhigAbMs: number, stumm?: Stumm): Lage => {
   if (h.status === 'arbeitet') {
     if (h.werkzeug && FRAGT_DICH.has(h.werkzeug.name)) return 'frage'
     if (offeneFreigabe(h, jetzt)) return 'freigabe'
     if (h.werkzeug && jetzt - h.werkzeug.seit >= FREIGABE_AB_MS) return 'freigabe'
     return 'arbeitet'
   }
-  if (jetzt - h.statusSeit >= ruhigAbMs) return 'ruhig'
+  if (jetzt - h.statusSeit >= ruhigAbMs || gestelltVon(h, jetzt, ruhigAbMs, stumm)) return 'ruhig'
   return h.hintergrund ? 'hintergrund' : 'wartet'
 }
 
@@ -171,9 +190,9 @@ export const hintergrundVon = (
 const hintergrundText = (b: NonNullable<Herzschlag['hintergrund']>) =>
   `${b.text}${b.anzahl > 1 ? ` +${b.anzahl - 1}` : ''}`
 
-export const ordnen = (liste: readonly Herzschlag[], jetzt: number, ruhigAbMs: number) =>
+export const ordnen = (liste: readonly Herzschlag[], jetzt: number, ruhigAbMs: number, stumm?: Stumm) =>
   liste
-    .map(h => ({ h, lage: lageVon(h, jetzt, ruhigAbMs) }))
+    .map(h => ({ h, lage: lageVon(h, jetzt, ruhigAbMs, stumm), gestellt: gestelltVon(h, jetzt, ruhigAbMs, stumm) }))
     .sort(
       (a, b) =>
         RANG[a.lage] - RANG[b.lage] ||
@@ -315,8 +334,10 @@ export function protokollAuswerten(t: string): { titel?: string; aufrufe: Aufruf
   return { titel, aufrufe }
 }
 
-export const zustandVon = (h: Herzschlag, lage: Lage, jetzt: number) => {
+export const zustandVon = (h: Herzschlag, lage: Lage, jetzt: number, gestellt = false) => {
   const w = h.werkzeug
+  if (gestellt)
+    return `ruhig gestellt · still seit ${dauer(jetzt - h.statusSeit)}${h.hintergrund ? ` · im Hintergrund: ${hintergrundText(h.hintergrund)}` : ''}`
   switch (lage) {
     case 'frage':
       return `fragt dich (${w?.name})`
@@ -493,6 +514,22 @@ async function ordnerHolen($: Api) {
 const dateiVon = (ordner: string, id: string) =>
   `${ordner}/${id.replace(/[^A-Za-z0-9._-]/g, '_')}.json`
 
+/** Marke „ruhig gestellt“ neben dem Herzschlag; ältere Fassungen lesen nur `.json` und übergehen sie. */
+const RUHIG_ENDUNG = '.ruhig'
+const stummVon = (ordner: string, id: string) =>
+  `${ordner}/${id.replace(/[^A-Za-z0-9._-]/g, '_')}${RUHIG_ENDUNG}`
+
+/**
+ * Stellt eine Sitzung ruhig, bis sich ihr Status ändert (`seit` = ihr statusSeit beim Klick).
+ * `seit` 0 hebt das auf. Danach gleich neu lesen, damit das Panel den Klick zeigt.
+ */
+async function stellen($: Api, id: string, seit: number) {
+  const ordner = await ordnerHolen($)
+  if (!ordner) return
+  await $.fs.write(stummVon(ordner, id), JSON.stringify({ v: 1, id, statusSeit: seit }))
+  await lesen($)
+}
+
 /** Das jüngste laufende Werkzeug und wie viele gerade laufen. */
 const werkzeugJetzt = () => {
   let neu: { name: string; seit: number } | undefined
@@ -516,13 +553,73 @@ async function freigabeMerken($: Api, id: string | undefined, wartet: boolean) {
   void schreiben($)
 }
 
+/**
+ * Zeit der letzten Antwort in einem Stück Protokoll: die jüngste Antwortzeile des Hauptgesprächs
+ * (keine Subagenten) mit Zeitstempel. Eine abgeschnittene erste Zeile wird übergangen.
+ */
+export const letzteAntwortAus = (text: string): number | undefined => {
+  const zeilen = text.split('\n')
+  for (let i = zeilen.length - 1; i >= 0; i--) {
+    const z = zeilen[i] ?? ''
+    if (!z.includes('"type":"assistant"')) continue
+    try {
+      const o = JSON.parse(z) as { type?: unknown; isSidechain?: unknown; timestamp?: unknown }
+      if (o.type !== 'assistant' || o.isSidechain === true || typeof o.timestamp !== 'string') continue
+      const t = Date.parse(o.timestamp)
+      if (Number.isFinite(t)) return t
+    } catch {
+      // abgeschnitten oder keine Protokollzeile
+    }
+  }
+  return undefined
+}
+
+/** Die letzte Antwort im eigenen Protokoll, nur wenn das Protokoll zu dieser Kennung gehört. */
+async function letzteAntwort($: Api, id: string) {
+  const pfad = (await $.session.info()).transcriptPath
+  if (!pfad || !pfad.endsWith(`/${id}.jsonl`)) return undefined
+  const st = await $.fs.stat(pfad)
+  if (st.kind !== 'file') return undefined
+  const start = Math.max(0, st.size - ANTWORT_SUCHE)
+  return letzteAntwortAus(await $.fs.read(pfad, { offset: start, length: st.size - start }))
+}
+
+const zeitpunkt = (t: unknown): t is number => typeof t === 'number' && Number.isFinite(t)
+
+/**
+ * Seit wann eine Sitzung beim Start ruht. Ein bloßes Öffnen ist kein Zug: Die alte Herzschlag-Datei
+ * oder die letzte Antwort im Protokoll gibt die Zeit vor. Nur eine neue Sitzung beginnt jetzt.
+ */
+async function ruhtSeit($: Api, id: string, jetzt: number): Promise<{ seit: number; auftrag?: string }> {
+  let alt: Herzschlag | undefined
+  try {
+    const ordner = await ordnerHolen($)
+    if (ordner) {
+      const pfad = dateiVon(ordner, id)
+      const s = JSON.parse(await $.fs.read(pfad)) as Herzschlag
+      if (eigenerHerzschlag(ordner, pfad, s) && s.id === id) alt = s
+    }
+  } catch {
+    // keine alte Datei
+  }
+  const auftrag = cfg.zeigeAuftrag && typeof alt?.auftrag === 'string' ? alt.auftrag : undefined
+  const fertig = (t: number) => ({ seit: Math.min(t, jetzt), auftrag })
+  if (alt?.status === 'wartet' && zeitpunkt(alt.statusSeit)) return fertig(alt.statusSeit)
+  if (alt?.status === 'arbeitet' && zeitpunkt(alt.zuletzt)) return fertig(alt.zuletzt)
+  const antwort = await letzteAntwort($, id).catch(() => undefined)
+  if (zeitpunkt(antwort)) return fertig(antwort)
+  if (alt?.status === 'beendet' && zeitpunkt(alt.statusSeit)) return fertig(alt.statusSeit)
+  return fertig(jetzt)
+}
+
 async function anfangen($: Api, id: string, jetzt: number): Promise<Herzschlag> {
-  const [ordner, repo, modell, oberflaeche, host] = await Promise.all([
+  const [ordner, repo, modell, oberflaeche, host, ruht] = await Promise.all([
     $.session.cwd(),
     $.session.repo().catch(() => null),
     $.session.model().catch(() => undefined),
     $.session.surface().catch(() => null),
     $.env.get('CLAUDE_CODE_HOST_SESSION_ID').catch(() => undefined),
+    ruhtSeit($, id, jetzt).catch(() => ({ seit: jetzt, auftrag: undefined })),
   ])
   return {
     v: 1,
@@ -531,8 +628,9 @@ async function anfangen($: Api, id: string, jetzt: number): Promise<Herzschlag> 
     ordner,
     modell,
     status: 'wartet',
-    statusSeit: jetzt,
+    statusSeit: ruht.seit,
     zuletzt: jetzt,
+    auftrag: ruht.auftrag,
     oberflaeche: oberflaeche ?? undefined,
     hostId: host && HOST_ID.test(host) ? host : undefined,
   }
@@ -635,10 +733,23 @@ async function lesen($: Api) {
   const raeumen = jetzt - zuletztAufgeraeumt >= AUFRAEUMEN_TAKT_MS
   const liste: Herzschlag[] = []
   const weg: string[] = []
+  const marken: { pfad: string; id: string; seit: number; alt: boolean }[] = []
   for (const d of eintraege) {
-    if (d.kind !== 'file' || d.isLink || !d.name.endsWith('.json') || d.size > EIGEN_MAX_BYTES) continue
+    if (d.kind !== 'file' || d.isLink || d.size > EIGEN_MAX_BYTES) continue
     const pfad = `${ordner}/${d.name}`
     const alt = jetzt - d.mtimeMs > AUFRAEUMEN_NACH_MS
+    if (d.name.endsWith(RUHIG_ENDUNG)) {
+      if (alt && !raeumen) continue
+      try {
+        const m = JSON.parse(await $.fs.read(pfad)) as { v?: unknown; id?: unknown; statusSeit?: unknown }
+        if (m?.v === 1 && typeof m.id === 'string' && zeitpunkt(m.statusSeit) && stummVon(ordner, m.id) === pfad)
+          marken.push({ pfad, id: m.id, seit: m.statusSeit, alt })
+      } catch {
+        // halb geschrieben oder fremd
+      }
+      continue
+    }
+    if (!d.name.endsWith('.json')) continue
     // Seit 3 min still: zeigt nichts. Älter als 24 h: nur lesen, wenn aufgeräumt wird.
     if (alt ? !raeumen : jetzt - d.mtimeMs > WEG_NACH_MS) continue
     let schlag: Herzschlag | undefined
@@ -655,9 +766,17 @@ async function lesen($: Api) {
     if (jetzt - schlag.zuletzt > WEG_NACH_MS) continue
     liste.push(schlag)
   }
-  stand = { liste, ...basis }
+  // Eine Marke gilt, bis sich der Status ihrer Sitzung ändert; danach und nach 24 h ohne Sitzung räumt sie weg.
+  const stumm: Record<string, number> = {}
+  for (const m of marken) {
+    const s = liste.find(h => h.id === m.id)
+    if (s && s.statusSeit > m.seit) weg.push(m.pfad)
+    else if (m.alt && !s) weg.push(m.pfad)
+    else if (m.seit > 0) stumm[m.id] = m.seit
+  }
+  stand = { liste, ...basis, ...(Object.keys(stumm).length ? { stumm } : {}) }
   await update($, radar, () => stand)
-  statuszeileSetzen($, ordnen(liste, jetzt, cfg.ruhigAbMs))
+  statuszeileSetzen($, ordnen(liste, jetzt, cfg.ruhigAbMs, stumm))
   if (raeumen) await aufraeumen($, weg, jetzt)
 }
 
@@ -705,11 +824,11 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'sitzungsradar' }, async $ => {
     await lesen($).catch(() => {})
     const platz = await oeffnen($)
-    const zeilen = ordnen(stand.liste, stand.gelesen, cfg.ruhigAbMs)
+    const zeilen = ordnen(stand.liste, stand.gelesen, cfg.ruhigAbMs, stand.stumm)
     const text = [
       `${TITEL}: ${zeilen.length ? kopfVon(zeilen) : 'keine Sitzung gemeldet'}`,
-      ...zeilen.flatMap(({ h, lage }) => [
-        `${ZEICHEN[lage]} ${anzeigeVon(h)}${h.id === stand.eigeneId ? ' (diese Sitzung)' : ''}: ${zustandVon(h, lage, stand.gelesen)}`,
+      ...zeilen.flatMap(({ h, lage, gestellt }) => [
+        `${ZEICHEN[lage]} ${anzeigeVon(h)}${h.id === stand.eigeneId ? ' (diese Sitzung)' : ''}: ${zustandVon(h, lage, stand.gelesen, gestellt)}`,
         ...(h.titel ? [`   ${herkunftVon(h)}`] : []),
         ...abschnittVon(h, 200).map(z => ` ${z}`),
         ...(hatSprung(h, stand.eigeneId) && h.hostId ? [`   Öffnen: ${linkVon(h.hostId)}`] : []),
@@ -816,7 +935,8 @@ export const register: Register = (on, options) => {
     const r = await read($, radar)
     const breite = Math.max(20, e.props.bodyColumns ?? 40)
     const ruhigAb = r.ruhigAbMs ?? 15 * 60_000
-    const zeilen = ordnen(r.liste, r.gelesen, ruhigAb)
+    const zeilen = ordnen(r.liste, r.gelesen, ruhigAb, r.stumm)
+    const kurz = breite < 50
     const kopf = (s: Herzschlag, lage: Lage, platz: number) => (
       <Text color={FARBE[lage]} dimColor={lage === 'ruhig'}>
         {kuerzen(
@@ -835,36 +955,65 @@ export const register: Register = (on, options) => {
             Noch keine Sitzung gemeldet. Jede Sitzung mit diesem Mod erscheint hier, sobald sie startet.
           </Text>
         )}
-        {zeilen.map(({ h: s, lage }) => (
-          <Box flexDirection="column">
-            <Text> </Text>
-            {hatSprung(s, r.eigeneId) ? (
-              <Box flexDirection="row" justifyContent="space-between" columnGap={1}>
-                <Box flexShrink={1}>{kopf(s, lage, breite - 11)}</Box>
-                <Button
-                  key={`oeffnen-${s.id}`}
-                  label="Öffnen"
-                  variant={lage === 'frage' || lage === 'freigabe' ? 'primary' : 'secondary'}
-                  onPress={() => void springen($, s.hostId)}
-                />
-              </Box>
-            ) : (
-              kopf(s, lage, breite)
-            )}
-            <Text dimColor>
-              {kuerzen(
-                `  ${zustandVon(s, lage, r.gelesen)}${s.titel ? ` · ${herkunftVon(s)}` : ''}${s.modell ? ` · ${modellKurz(s.modell)}` : ''}`,
-                breite,
+        {zeilen.map(({ h: s, lage, gestellt }) => {
+          // Ruhig stellen geht, solange die Sitzung auf dich wartet; Zeigen hebt das wieder auf.
+          const ruhigLabel = lage === 'wartet' || lage === 'hintergrund' ? (kurz ? 'Ruhig' : 'Ruhig stellen') : undefined
+          const zeigenLabel = gestellt ? 'Zeigen' : undefined
+          const sprung = hatSprung(s, r.eigeneId)
+          const knoepfe = [ruhigLabel, zeigenLabel, sprung ? 'Öffnen' : undefined]
+            .filter((l): l is string => !!l)
+            .reduce((summe, l) => summe + l.length + 5, 0)
+          return (
+            <Box flexDirection="column">
+              <Text> </Text>
+              {knoepfe ? (
+                <Box flexDirection="row" justifyContent="space-between" columnGap={1}>
+                  <Box flexShrink={1}>{kopf(s, lage, breite - knoepfe)}</Box>
+                  <Box flexDirection="row" columnGap={1}>
+                    {ruhigLabel && (
+                      <Button
+                        key={`ruhig-${s.id}`}
+                        label={ruhigLabel}
+                        variant="secondary"
+                        onPress={() => void stellen($, s.id, s.statusSeit).catch(() => {})}
+                      />
+                    )}
+                    {zeigenLabel && (
+                      <Button
+                        key={`zeigen-${s.id}`}
+                        label={zeigenLabel}
+                        variant="secondary"
+                        onPress={() => void stellen($, s.id, 0).catch(() => {})}
+                      />
+                    )}
+                    {sprung && (
+                      <Button
+                        key={`oeffnen-${s.id}`}
+                        label="Öffnen"
+                        variant={lage === 'frage' || lage === 'freigabe' ? 'primary' : 'secondary'}
+                        onPress={() => void springen($, s.hostId)}
+                      />
+                    )}
+                  </Box>
+                </Box>
+              ) : (
+                kopf(s, lage, breite)
               )}
-            </Text>
-            {abschnittVon(s, breite).map(z => (
-              <Text dimColor>{z}</Text>
-            ))}
-            {r.zeigeAuftrag !== false && s.auftrag && (
-              <Text dimColor>{kuerzen(`  „${s.auftrag}“`, breite)}</Text>
-            )}
-          </Box>
-        ))}
+              <Text dimColor>
+                {kuerzen(
+                  `  ${zustandVon(s, lage, r.gelesen, gestellt)}${s.titel ? ` · ${herkunftVon(s)}` : ''}${s.modell ? ` · ${modellKurz(s.modell)}` : ''}`,
+                  breite,
+                )}
+              </Text>
+              {abschnittVon(s, breite).map(z => (
+                <Text dimColor>{z}</Text>
+              ))}
+              {r.zeigeAuftrag !== false && s.auftrag && (
+                <Text dimColor>{kuerzen(`  „${s.auftrag}“`, breite)}</Text>
+              )}
+            </Box>
+          )
+        })}
       </Box>
     )
   })
