@@ -6,9 +6,11 @@ import {
   abschnittVon,
   dauer,
   ersterSatz,
+  gestelltVon,
   hintergrundVon,
   kopfVon,
   lageVon,
+  letzteAntwortAus,
   ordnen,
   projektVon,
   protokollAuswerten,
@@ -578,4 +580,177 @@ test('das Stop-Signal setzt den Hintergrund, in beiden Reihenfolgen, und ein Abs
   eigen = eigenVon(dateien)
   expect(eigen.status).toBe('beendet')
   expect(eigen.hintergrund).toBe(undefined)
+})
+
+/** Wartet, bis das Panel etwas zeigt (es zeichnet nach dem Lesen neu). */
+const bisSichtbar = async (fertig: () => Promise<boolean>) => {
+  for (let i = 0; i < 200 && !(await fertig()); i++) await new Promise<void>(r => setTimeout(() => r(), 1))
+}
+
+/** Eine Antwortzeile im Protokoll, wie Claude Code sie schreibt (seit 0.2.6 gelesen). */
+const antwort = (timestamp: string, isSidechain = false) =>
+  JSON.stringify({ type: 'assistant', isSidechain, timestamp, message: { content: [{ type: 'text', text: 'Fertig.' }] } })
+// JETZT ist 2027-01-15T08:00:00.000Z.
+const VOR_2H = '2027-01-15T06:00:00.000Z'
+const VOR_1MIN = '2027-01-15T07:59:00.000Z'
+
+test('Öffnen ist kein Zug: die Sitzung behält die Zeit aus ihrem alten Herzschlag (seit 0.2.6)', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/eigen.json`]: datei(
+      schlag({
+        id: 'eigen',
+        projekt: 'website',
+        statusSeit: JETZT - 3 * 3_600_000,
+        zuletzt: JETZT - 3 * 3_600_000,
+        auftrag: 'Bau die Seite',
+      }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const eigen = eigenVon(dateien)
+  expect(eigen.status).toBe('wartet')
+  expect(eigen.statusSeit).toBe(JETZT - 3 * 3_600_000)
+  expect(eigen.zuletzt).toBe(JETZT)
+  expect(eigen.auftrag).toBe('Bau die Seite')
+  expect(lageVon(eigen, JETZT, 900_000)).toBe('ruhig')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /radar-test/ }))?.text).toBe('· website › radar-test  (diese Sitzung)')
+  // Hinter der Lage steht das Modell der Sitzung.
+  expect((await ui.find({ type: 'Text', text: /ruhig seit/ }))?.text?.startsWith('  ruhig seit 3 h ·')).toBe(true)
+  await ui.unmount()
+})
+
+test('lief die Sitzung zuletzt, gilt ihr letzter Herzschlag', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/eigen.json`]: datei(
+      schlag({ id: 'eigen', projekt: 'website', status: 'arbeitet', statusSeit: JETZT - 900_000, zuletzt: JETZT - 600_000 }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).status).toBe('wartet')
+  expect(eigenVon(dateien).statusSeit).toBe(JETZT - 600_000)
+})
+
+test('ohne alten Herzschlag zählt die letzte Antwort im Protokoll, nie ein Subagent', async ($, on) => {
+  const { dateien } = welt(on, {
+    [PROTOKOLL]: {
+      text: [titelZeile('Seite bauen'), antwort(VOR_2H), antwort(VOR_1MIN, true), ''].join('\n'),
+      mtimeMs: JETZT - 60_000,
+    },
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).statusSeit).toBe(JETZT - 7_200_000)
+})
+
+test('eine neue Sitzung beginnt jetzt', async ($, on) => {
+  const { dateien } = welt(on, {})
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).statusSeit).toBe(JETZT)
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('wartet')
+})
+
+test('letzte Antwort: jüngste Zeile des Hauptgesprächs, abgeschnittene Zeilen zählen nicht', () => {
+  const abgeschnitten = antwort(VOR_1MIN).slice(5)
+  expect(letzteAntwortAus([antwort(VOR_2H), antwort(VOR_1MIN, true), ''].join('\n'))).toBe(JETZT - 7_200_000)
+  expect(letzteAntwortAus([abgeschnitten, antwort(VOR_2H)].join('\n'))).toBe(JETZT - 7_200_000)
+  expect(letzteAntwortAus(abgeschnitten)).toBe(undefined)
+  expect(letzteAntwortAus(JSON.stringify({ type: 'assistant', message: {} }))).toBe(undefined)
+  expect(letzteAntwortAus(JSON.stringify({ type: 'user', timestamp: VOR_2H }))).toBe(undefined)
+  expect(letzteAntwortAus('')).toBe(undefined)
+})
+
+test('Ruhig stellen graut eine wartende Sitzung aus, Zeigen holt sie zurück (seit 0.2.6)', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'shop-relaunch' })),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 2 warten')
+  expect(Boolean(await ui.find({ key: 'ruhig-a' }))).toBe(true)
+  // Auch die eigene Sitzung lässt sich ruhig stellen.
+  expect(Boolean(await ui.find({ key: 'ruhig-eigen' }))).toBe(true)
+  expect(Boolean(await ui.find({ key: 'zeigen-a' }))).toBe(false)
+
+  await ui.press({ key: 'ruhig-a' })
+  await bisSichtbar(async () => Boolean(await ui.find({ key: 'zeigen-a' })))
+  expect(JSON.parse(dateien[`${ORDNER}/a.ruhig`]?.text ?? '{}')).toEqual({ v: 1, id: 'a', statusSeit: JETZT - 60_000 })
+  expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('· shop-relaunch')
+  expect((await ui.find({ type: 'Text', text: /ruhig gestellt/ }))?.text).toBe('  ruhig gestellt · still seit 1 min')
+  expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 1 wartet')
+  expect(Boolean(await ui.find({ key: 'ruhig-a' }))).toBe(false)
+
+  const r = await $.command.run({
+    command: 'sitzungsradar',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 200 },
+  })
+  expect(r.text).toContain('· shop-relaunch: ruhig gestellt · still seit 1 min')
+
+  await ui.press({ key: 'zeigen-a' })
+  await bisSichtbar(async () => Boolean(await ui.find({ key: 'ruhig-a' })))
+  expect(JSON.parse(dateien[`${ORDNER}/a.ruhig`]?.text ?? '{}')).toEqual({ v: 1, id: 'a', statusSeit: 0 })
+  expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('○ shop-relaunch')
+  expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 2 warten')
+  expect(Boolean(await ui.find({ key: 'zeigen-a' }))).toBe(false)
+  await ui.unmount()
+})
+
+test('Marken: der nächste Zug hebt sie auf, ohne Sitzung gehen sie nach 24 h, fremde bleiben', async ($, on) => {
+  const ALT = JETZT - 25 * 60 * 60_000
+  const marke = (id: string, statusSeit: number) => JSON.stringify({ v: 1, id, statusSeit })
+  const { geloescht } = welt(on, {
+    // Die Sitzung hat seit dem Klick weitergearbeitet: die Marke ist überholt.
+    [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'Anfang', statusSeit: JETZT - 10_000 })),
+    [`${ORDNER}/a.ruhig`]: { text: marke('a', JETZT - 60_000), mtimeMs: JETZT - 60_000 },
+    // Seit dem Klick unverändert: bleibt ruhig.
+    [`${ORDNER}/b.json`]: datei(schlag({ id: 'b', projekt: 'Bestand' })),
+    [`${ORDNER}/b.ruhig`]: { text: marke('b', JETZT - 60_000), mtimeMs: JETZT - 60_000 },
+    // Keine Sitzung mehr, seit 25 h: weg. Keine Sitzung, aber frisch: bleibt.
+    [`${ORDNER}/weg.ruhig`]: { text: marke('weg', ALT), mtimeMs: ALT },
+    [`${ORDNER}/frisch.ruhig`]: { text: marke('frisch', JETZT - 60_000), mtimeMs: JETZT },
+    // Name passt nicht zur Kennung, halb geschrieben: fremd, bleibt.
+    [`${ORDNER}/kopie.ruhig`]: { text: marke('andere', ALT), mtimeMs: ALT },
+    [`${ORDNER}/halb.ruhig`]: { text: '{"v":1,"id":"ha', mtimeMs: ALT },
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  expect([...geloescht].sort()).toEqual([`${ORDNER}/a.ruhig`, `${ORDNER}/weg.ruhig`])
+  const r = await $.command.run({
+    command: 'sitzungsradar',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 200 },
+  })
+  expect(r.text).toContain('○ Anfang: wartet auf dich')
+  expect(r.text).toContain('· Bestand: ruhig gestellt · still seit 1 min')
+})
+
+test('gestellt gilt nur, solange die Sitzung nicht arbeitet und ihr Status bleibt', () => {
+  const h = schlag({ id: 'a', projekt: 'x' })
+  const stumm = { a: JETZT - 60_000 }
+  expect(gestelltVon(h, JETZT, 900_000, stumm)).toBe(true)
+  expect(lageVon(h, JETZT, 900_000, stumm)).toBe('ruhig')
+  expect(lageVon(h, JETZT, 900_000)).toBe('wartet')
+  expect(gestelltVon(h, JETZT, 900_000, { b: JETZT - 60_000 })).toBe(false)
+  // Ein neuer Status nach dem Klick hebt die Marke auf.
+  expect(gestelltVon(h, JETZT, 900_000, { a: JETZT - 120_000 })).toBe(false)
+  // Arbeit zeigt sich immer.
+  const arbeitet = schlag({ id: 'a', projekt: 'x', status: 'arbeitet' })
+  expect(gestelltVon(arbeitet, JETZT, 900_000, stumm)).toBe(false)
+  expect(lageVon(arbeitet, JETZT, 900_000, stumm)).toBe('arbeitet')
+  // Nach 15 min ist sie ohnehin ruhig, ohne Vermerk „gestellt“.
+  const still = schlag({ id: 'a', projekt: 'x', statusSeit: JETZT - 1_000_000 })
+  expect(gestelltVon(still, JETZT, 900_000, { a: still.statusSeit })).toBe(false)
+  expect(lageVon(still, JETZT, 900_000)).toBe('ruhig')
+  // Wer auf den eigenen Hintergrund wartet, lässt sich auch ruhig stellen.
+  const hinten = schlag({ id: 'a', projekt: 'x', hintergrund: { text: 'Bash: npm test', anzahl: 1 } })
+  expect(lageVon(hinten, JETZT, 900_000, stumm)).toBe('ruhig')
+  expect(zustandVon(hinten, 'ruhig', JETZT, true)).toBe('ruhig gestellt · still seit 1 min · im Hintergrund: Bash: npm test')
+  const zeilen = ordnen([h, arbeitet], JETZT, 900_000, stumm)
+  expect(zeilen.map(z => z.gestellt)).toEqual([false, true])
+  expect(kopfVon(zeilen)).toBe('2 Sitzungen · 1 arbeitet')
 })
