@@ -32,11 +32,11 @@ Sitzungsradar
   Abschnitt: Umsetzung · Schritt 3/4: Eingabefelder prüfen
   „Bau mir die Eingabemaske für Rechnungen“
 
-○ Blog-Layout  (diese Sitzung)
+○ Blog-Layout  (diese Sitzung)                    [ Ruhig stellen ]
   wartet auf dich seit 2 min · website › blog · opus-5-5
   Abschnitt: Feinschliff · Stand: Das neue Layout ist online.
 
-◐ Datenimport                                     [ Öffnen ]
+◐ Datenimport                         [ Ruhig stellen ] [ Öffnen ]
   läuft im Hintergrund seit 4 min · Testlauf Import · kundendaten › import · sonnet-5-5
 
 · notizen
@@ -55,6 +55,9 @@ Jeder Eintrag zeigt:
   die App als Status in ihrer Seitenleiste zeigt.
 - **den Knopf „Öffnen“**: ein Druck, und die Desktop-App springt in diese Sitzung, damit du dort
   weitermachst. Braucht die Sitzung dich, ist der Knopf hervorgehoben.
+- **den Knopf „Ruhig stellen“** bei Sitzungen, die auf dich warten (○ oder ◐): ein Druck, und die Sitzung
+  wird blass („ruhig gestellt“), bis sie wieder arbeitet. Mit „Zeigen“ holst du sie sofort zurück.
+  In einem schmalen Panel heißt der Knopf kurz „Ruhig“.
 
 | Zeichen | Bedeutung |
 |---|---|
@@ -63,6 +66,10 @@ Jeder Eintrag zeigt:
 | ◐ | Läuft im Hintergrund weiter: Der Zug ist zu Ende, aber ein Befehl, ein Subagent oder ein geplanter Weckruf der Sitzung läuft noch, und sie meldet sich danach selbst. Du bist noch nicht dran |
 | ○ | Fertig, wartet auf deine nächste Eingabe |
 | · | Wartet schon lange (blass) |
+
+Eine Sitzung nur zu öffnen oder in der Desktop-App anzuklicken ist kein neuer Zug: Sie behält die Zeit
+ihrer letzten Antwort und bleibt blass, wenn sie es vorher war. ○ zeigt sie erst wieder, wenn Claude darin
+gearbeitet hat.
 
 Oben steht die Zusammenfassung, dazu kommt eine kurze Zeile in der Statusleiste („Radar 4 · 1 braucht dich“).
 Wer dich braucht, steht immer oben. `/sitzungsradar` schreibt dieselbe Übersicht in den Chat, mit dem Link
@@ -195,6 +202,12 @@ Ob nach einem Zug noch etwas im Hintergrund läuft, sagt Claude Code selbst: Am 
 die laufenden Hintergrundaufgaben und geplanten Weckrufe der Sitzung. Das Radar übernimmt davon nur
 die Beschreibung der ersten Aufgabe und die Anzahl.
 
+Startet eine Sitzung neu, etwa weil du sie in der Desktop-App anklickst, übernimmt sie die Zeit aus ihrer
+alten Datei. Fehlt die, nimmt sie die Zeit der letzten Antwort in ihrem Protokoll. „Ruhig stellen“ legt
+neben die Datei der Sitzung eine zweite, `<Kennung>.ruhig`, mit dem Zeitpunkt ihres letzten Wechsels.
+Alle Panels auf deinem Rechner sehen diese Marke. Sie gilt, bis die Sitzung einen neuen Zustand meldet;
+danach räumt das Radar sie weg.
+
 ## Datenschutz
 
 Alles bleibt auf deinem Rechner. Das Sitzungsradar sendet nichts ins Netz und ruft kein Modell auf;
@@ -205,11 +218,12 @@ Hintergrund weiterläuft, der Name der Sitzung,
 ihr Kapitel, Schritt und Stand (je höchstens 80 Zeichen), die Kennung für den Sprung und, wenn du es
 nicht abschaltest, die ersten 140 Zeichen deiner letzten Eingabe. Schalte „Letzten Auftrag zeigen“
 aus, wenn du das nicht willst; dann schreibt das Radar die Eingabe auch nicht mehr in die Datei.
-Für Name, Kapitel, Schritt und Stand liest jede Sitzung ihr eigenes Protokoll auf deinem Rechner und
-übernimmt daraus nur diese Angaben.
+Für Name, Kapitel, Schritt, Stand und die Zeit ihrer letzten Antwort liest jede Sitzung ihr eigenes Protokoll
+auf deinem Rechner und übernimmt daraus nur diese Angaben. Eine Ruhig-Marke enthält nur die Kennung der
+Sitzung und einen Zeitpunkt.
 
 Das Radar startet genau zwei Programme: `rm -- <Datei>` für die eigenen Dateien beendeter oder seit
-24 Stunden stiller Sitzungen und, wenn du „Öffnen“ drückst, `open <Link>` (macOS) bzw.
+24 Stunden stiller Sitzungen sowie für überholte Ruhig-Marken und, wenn du „Öffnen“ drückst, `open <Link>` (macOS) bzw.
 `rundll32 url.dll,FileProtocolHandler <Link>` (Windows). Aus der Umgebung liest es nur `HOME` (für den
 Standardordner) und `CLAUDE_CODE_HOST_SESSION_ID` (die Kennung der Desktop-Sitzung für den Sprung).
 
@@ -227,6 +241,10 @@ Das ganze Verhalten steht in [`hooks/register.tsx`](hooks/register.tsx).
   die Sitzung nach der Ruhezeit blass wird. Ein dauerhaft laufender Prozess, etwa ein Entwicklungsserver,
   hält ◐ ebenso. Wartet die Hintergrundaufgabe selbst auf dich (etwa auf Touch ID), sieht das Radar das nicht.
 - Sitzungen ohne Sitzungsradar sieht das Panel nicht.
+- „Ruhig stellen“ gilt für alle Panels auf diesem Rechner, nicht nur für das, in dem du drückst.
+- Öffnest du eine Sitzung, die über 24 Stunden still war, ist ihre alte Datei schon weggeräumt. Dann nimmt
+  das Radar die Zeit der letzten Antwort aus dem Protokoll. Findet es dort keine, gilt die Sitzung ab jetzt
+  als wartend und wird nach der Ruhezeit blass.
 - Der Knopf „Öffnen“ springt nur in Sitzungen der Claude-Desktop-App. Geprüft auf macOS; unter Windows
   ist der Weg eingebaut, aber noch nicht getestet.
 - Kapitel, Aufgabenliste und Stand führt die Desktop-App. In einer Terminal-Sitzung siehst du Projekt und
@@ -250,7 +268,9 @@ that lists every running Claude Code session across all your projects: its name,
 task-list step it is working on, and whether it is working (●), waiting on its own background work
 such as a command, subagent or scheduled wake-up (◐), waiting for you (○), needs you (◆: a
 question, a pending permission prompt, or a tool running for over a minute) or idle (·). An **Öffnen**
-("open") button jumps straight into that session in the Claude desktop app. Everything stays on your
+("open") button jumps straight into that session in the Claude desktop app. **Ruhig stellen** ("mute")
+greys out a session that is waiting for you until it works again, and **Zeigen** ("show") brings it back.
+Opening or clicking a session in the app does not count as activity: it keeps the time of its last reply. Everything stays on your
 machine: no network access, no model calls. The interface is in German.
 
 ```bash
@@ -266,10 +286,11 @@ Keep that folder: Claude Code loads the plugin from it on every start.
 **What it reads, writes and runs.** Each session writes one small JSON status file to
 `~/.claude/sitzungsradar/`: project name, working folder, worktree name, model, surface (such as
 terminal or desktop app), state, the running tool, a short description of background work, the session's title, chapter, step and status line, the desktop session
-ID, and, unless you turn it off, the first 140 characters of your last prompt. It reads its own session
-transcript for title, chapter and step, and the environment variables `HOME` and
+ID, and, unless you turn it off, the first 140 characters of your last prompt. Muting a session writes a
+second file, `<id>.ruhig`, holding only the session ID and a timestamp. It reads its own session
+transcript for title, chapter, step and the time of its last reply, and the environment variables `HOME` and
 `CLAUDE_CODE_HOST_SESSION_ID`. It runs two commands: `rm -- <file>` to delete its own status files of
-sessions that ended or have been silent for 24 hours, and `open <link>` (macOS) or
+sessions that ended or have been silent for 24 hours and stale mute files, and `open <link>` (macOS) or
 `rundll32 url.dll,FileProtocolHandler <link>` (Windows) when you press **Öffnen**, with a link of the form
 `claude://code/continue?session=<id>`. It never touches other files in that folder. It has no network
 access (`network.hosts` is empty) and makes no model calls.

@@ -47,6 +47,8 @@ export type Radar = {
   ruhigAbMs?: number
   zeigeAuftrag?: boolean
   fehler?: string
+  /** Von Hand ruhig gestellte Sitzungen: Kennung → ihr statusSeit beim Klick (seit 0.2.6). */
+  stumm?: Record<string, number>
 }
 
 declare module 'claude-code' {

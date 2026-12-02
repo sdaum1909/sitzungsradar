@@ -4,6 +4,25 @@ Alle nennenswerten Änderungen am Sitzungsradar. Die Versionsnummern folgen
 [Semantic Versioning](https://semver.org/lang/de/); die Fassung im Manifest
 (`.claude-plugin/plugin.json`) und der Git-Tag stimmen immer überein.
 
+## [0.2.6] – 2026-12-02
+
+### Neu
+- Knopf „Ruhig stellen“ bei jeder Sitzung, die auf dich wartet (○ oder ◐), auch bei der eigenen: Die
+  Sitzung wird sofort blass und trägt „ruhig gestellt · still seit …“. Der Kopf zählt sie nicht mehr als
+  wartend. Sobald sie wieder arbeitet oder ihren Zustand wechselt, zeigt das Radar sie wie gewohnt.
+- Knopf „Zeigen“ an einer ruhig gestellten Sitzung holt sie sofort zurück.
+
+### Geändert
+- Eine Sitzung in der Desktop-App nur zu öffnen oder anzuklicken ist kein Zug mehr. Bisher startete das
+  ihren Prozess neu, und sie stand 15 Minuten lang als „wartet auf dich seit 0 min“ im Radar. Jetzt behält
+  sie die Zeit aus ihrer alten Datei (bei einer laufenden Sitzung den letzten Herzschlag), sonst die der
+  letzten Antwort in ihrem Protokoll. Den letzten Auftrag übernimmt sie ebenfalls.
+
+### Intern
+- Ruhig-Marke `<Kennung>.ruhig` (`{ v, id, statusSeit }`) neben dem Herzschlag. Überholte Marken räumt
+  das Radar weg, Marken ohne Sitzung nach 24 Stunden. Ältere Panels lesen nur `.json` und übergehen sie.
+- Acht neue Tests (21 insgesamt).
+
 ## [0.2.5] – 2026-12-01
 
 ### Neu
