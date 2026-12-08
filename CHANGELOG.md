@@ -4,6 +4,28 @@ Alle nennenswerten Änderungen am Sitzungsradar. Die Versionsnummern folgen
 [Semantic Versioning](https://semver.org/lang/de/); die Fassung im Manifest
 (`.claude-plugin/plugin.json`) und der Git-Tag stimmen immer überein.
 
+## [0.3.0] – 2026-12-08
+
+### Neu
+- Bereich **PROJEKTE** über den Sitzungen: jedes Projekt mit Status, Frist in Worten („noch 13 Tage“,
+  gelb ab drei Tagen vorher, rot wenn vorbei), Stand (höchstens zwei Zeilen) und den Sitzungen, die daran
+  arbeiten. Der Projektname trägt die Farbe seiner dringendsten Sitzung; ohne Sitzung steht dort
+  „keine Sitzung auf diesem Mac“. Die Sitzungen folgen unter **SITZUNGEN**, jede mit `▸ Projekt` hinter
+  ihrem Zustand.
+- Die Projekte stehen in `projekte.json` im Herzschlag-Ordner (auch als Symlink). Das Radar liest sie nur.
+  Ist sie kaputt, nennt das Panel den Fehler und zeigt die Sitzungen weiter.
+- `/sitzungsradar projekt NAME` ordnet die Sitzung einem Projekt zu, `projekt -` keinem, `projekt` ohne
+  Namen gibt sie der Automatik zurück. Die Zuordnung übersteht einen Neustart der Sitzung.
+- Automatische Zuordnung: Läuft die Sitzung in einem Projekt von Claude Code, gilt dieses (Kennung aus
+  `CLAUDE_PROJECT_UUID`, Name aus der Projektzeile des Systemprompts). Sonst zählen die `merkmale` eines
+  Projekts, gefunden im Namen der Sitzung, im Repo oder im Zweig.
+- `/sitzungsradar` schreibt die Projekte über die Sitzungen in den Chat.
+
+### Intern
+- Herzschlag-Felder `zuordnung` und `claudeProjekt` (`{ id, name }`). Ältere Panels übergehen sie.
+- Ein `prompt.compose`-Hook liest nur die Projektzeile und gibt die Abschnitte unverändert weiter.
+- Elf neue Tests (32 insgesamt).
+
 ## [0.2.6] – 2026-12-02
 
 ### Neu

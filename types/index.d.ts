@@ -36,6 +36,28 @@ export type Herzschlag = {
   stand?: string
   /** Kennung der Sitzung in der Desktop-App, für den Sprung hinein. */
   hostId?: string
+  /**
+   * Das Claude-Projekt, an dem die Sitzung hängt: Kennung aus CLAUDE_PROJECT_UUID,
+   * Name aus dem Systemprompt (seit 0.3.0).
+   */
+  claudeProjekt?: { id?: string; name?: string }
+  /** Von Hand gesetztes Projekt (/sitzungsradar projekt NAME); „-“ heißt: keinem Projekt (seit 0.3.0). */
+  zuordnung?: string
+}
+
+/** Ein Projekt aus projekte.json im Radar-Ordner (seit 0.3.0). */
+export type ProjektDef = {
+  name: string
+  /** Frei wählbar, etwa „Pilot“, „aktiv“, „ruht“. */
+  status?: string
+  /** Ein Satz zum Stand. */
+  stand?: string
+  /** Frist als Datum JJJJ-MM-TT. */
+  bis?: string
+  /** Wörter, an denen das Radar Sitzungen zuordnet (Titel, Repo, Worktree, Ordner). */
+  merkmale?: string[]
+  /** Kennung des Claude-Projekts, wenn bekannt. */
+  id?: string
 }
 
 /** Was das Panel zeichnet. */
@@ -49,6 +71,10 @@ export type Radar = {
   fehler?: string
   /** Von Hand ruhig gestellte Sitzungen: Kennung → ihr statusSeit beim Klick (seit 0.2.6). */
   stumm?: Record<string, number>
+  /** Projekte aus projekte.json, in der Reihenfolge der Datei (seit 0.3.0). */
+  projekte?: ProjektDef[]
+  /** Was an projekte.json nicht stimmt. */
+  projekteFehler?: string
 }
 
 declare module 'claude-code' {

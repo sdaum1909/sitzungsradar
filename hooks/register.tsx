@@ -3,7 +3,7 @@
 import { atom, read, update } from 'claude-code'
 import type { FsEntry, Hook, PluginOptions, Register, Timer } from 'claude-code'
 
-import type { Herzschlag, Radar } from '../types'
+import type { Herzschlag, ProjektDef, Radar } from '../types'
 
 type Api = Parameters<Hook<'session.start'>>[0]
 type Lage = 'frage' | 'freigabe' | 'arbeitet' | 'hintergrund' | 'wartet' | 'ruhig'
@@ -60,7 +60,7 @@ const ANTWORT_SUCHE = 1024 * 1024
 const radar = atom(
   { plugin: 'sitzungsradar', key: 'radar' } as const,
   { liste: [], gelesen: 0 },
-  { shape: 'radar-3' },
+  { shape: 'radar-4' },
 )
 
 type Einstellungen = {
@@ -372,6 +372,206 @@ export const kopfVon = (zeilen: readonly { lage: Lage }[]) => {
   return teile.join(' · ')
 }
 
+// ---- Projekte ------------------------------------------------------------------------
+
+/** Projekte mit Status, Frist und Stand: eine Datei im Radar-Ordner, von Hand oder von einer Sitzung gepflegt. */
+export const PROJEKTE_DATEI = 'projekte.json'
+const PROJEKTE_MAX = 50
+const MERKMALE_MAX = 30
+const PROJEKTE_MAX_BYTES = 256 * 1024
+const NAME_LAENGE = 60
+const STAND_LAENGE = 300
+/** So nennt der Systemprompt das Claude-Projekt, an dem eine Sitzung hängt. */
+const PROJEKT_MUSTER = /This session is attached to the Project \*\*"([^"\n]{1,120})"\*\*/
+const PROJEKT_ID = /^[0-9a-f][0-9a-f-]{7,63}$/i
+/** Zuordnung „keinem Projekt“: dann greifen auch die Merkmale nicht. */
+export const KEIN_PROJEKT = '-'
+
+/** Zum Vergleichen: klein, ohne Akzente, nur Buchstaben und Ziffern. */
+export const norm = (t: string) =>
+  t
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+
+const kurzText = (v: unknown, n: number) => (typeof v === 'string' ? kuerzen(einzeilig(v), n) : '')
+
+const datumVon = (t: string) => {
+  const m = t.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return undefined
+  const j = Number(m[1])
+  const mo = Number(m[2])
+  const ta = Number(m[3])
+  const d = new Date(Date.UTC(j, mo - 1, ta))
+  return d.getUTCFullYear() === j && d.getUTCMonth() === mo - 1 && d.getUTCDate() === ta ? { j, mo, ta } : undefined
+}
+
+/** Liest projekte.json: `{ "projekte": [...] }` oder gleich die Liste. Was nicht passt, steht in `fehler`. */
+export function projekteAus(roh: string): { projekte: ProjektDef[]; fehler?: string } {
+  let daten: unknown
+  try {
+    daten = JSON.parse(roh)
+  } catch {
+    return { projekte: [], fehler: `${PROJEKTE_DATEI} ist kein gültiges JSON.` }
+  }
+  const liste = Array.isArray(daten)
+    ? daten
+    : daten && typeof daten === 'object'
+      ? (daten as { projekte?: unknown }).projekte
+      : undefined
+  if (!Array.isArray(liste))
+    return { projekte: [], fehler: `${PROJEKTE_DATEI}: erwartet {"projekte": [{"name": "…"}]}.` }
+  const projekte: ProjektDef[] = []
+  const namen = new Set<string>()
+  const hinweise: string[] = []
+  let uebergangen = 0
+  for (const e of liste) {
+    if (projekte.length >= PROJEKTE_MAX) break
+    const o = (e && typeof e === 'object' && !Array.isArray(e) ? e : {}) as Record<string, unknown>
+    const name = kurzText(o.name, NAME_LAENGE)
+    if (!norm(name) || namen.has(norm(name))) {
+      uebergangen++
+      continue
+    }
+    namen.add(norm(name))
+    const p: ProjektDef = { name }
+    const status = kurzText(o.status, 40)
+    if (status) p.status = status
+    const stand = kurzText(o.stand, STAND_LAENGE)
+    if (stand) p.stand = stand
+    if (typeof o.bis === 'string' && o.bis) {
+      if (datumVon(o.bis)) p.bis = o.bis
+      else hinweise.push(`„${name}“: Frist „${kuerzen(o.bis, 20)}“ ist kein Datum (JJJJ-MM-TT)`)
+    }
+    if (Array.isArray(o.merkmale)) {
+      const m = o.merkmale
+        .map(x => kurzText(x, NAME_LAENGE))
+        .filter(x => norm(x).length >= 3)
+        .slice(0, MERKMALE_MAX)
+      if (m.length) p.merkmale = m
+    }
+    if (typeof o.id === 'string' && PROJEKT_ID.test(o.id)) p.id = o.id.toLowerCase()
+    projekte.push(p)
+  }
+  if (uebergangen) hinweise.push(`${uebergangen} ${uebergangen === 1 ? 'Eintrag' : 'Einträge'} ohne Namen oder doppelt`)
+  return hinweise.length ? { projekte, fehler: `${PROJEKTE_DATEI}: ${hinweise.join('; ')}.` } : { projekte }
+}
+
+/** Die Frist in Worten, nach Kalendertagen; `farbe`, wenn sie knapp oder vorbei ist. */
+export function fristVon(bis: string | undefined, jetzt: number): { text: string; farbe?: string } | undefined {
+  const d = bis ? datumVon(bis) : undefined
+  if (!d) return undefined
+  const heute = new Date(jetzt)
+  const tage = Math.round(
+    (Date.UTC(d.j, d.mo - 1, d.ta) - Date.UTC(heute.getFullYear(), heute.getMonth(), heute.getDate())) / 86_400_000,
+  )
+  const zwei = (n: number) => String(n).padStart(2, '0')
+  const datum = `${zwei(d.ta)}.${zwei(d.mo)}.${d.j === heute.getFullYear() ? '' : d.j}`
+  if (tage < 0) return { text: `Frist seit ${-tage} ${tage === -1 ? 'Tag' : 'Tagen'} vorbei (${datum})`, farbe: 'error' }
+  if (tage === 0) return { text: `Frist heute (${datum})`, farbe: 'warning' }
+  if (tage === 1) return { text: `Frist morgen (${datum})`, farbe: 'warning' }
+  return { text: `noch ${tage} Tage (bis ${datum})`, ...(tage <= 3 ? { farbe: 'warning' } : {}) }
+}
+
+/** Der Projektname aus dem Systemprompt, wenn die Sitzung an einem Claude-Projekt hängt. */
+export function projektAusPrompt(abschnitte: readonly { text?: unknown }[] | undefined) {
+  for (const s of abschnitte ?? []) {
+    if (typeof s?.text !== 'string') continue
+    const n = kurzText(s.text.match(PROJEKT_MUSTER)?.[1], NAME_LAENGE)
+    if (norm(n)) return n
+  }
+  return undefined
+}
+
+const claudeProjektVon = (v: unknown): Herzschlag['claudeProjekt'] => {
+  if (!v || typeof v !== 'object') return undefined
+  const o = v as Record<string, unknown>
+  const id = typeof o.id === 'string' && PROJEKT_ID.test(o.id) ? o.id.toLowerCase() : undefined
+  const name = kurzText(o.name, NAME_LAENGE)
+  if (!id && !norm(name)) return undefined
+  return { ...(id ? { id } : {}), ...(norm(name) ? { name } : {}) }
+}
+
+export type Zuordnung = { name: string; def?: ProjektDef; wie: 'hand' | 'claude' | 'merkmal' }
+
+const nachName = (defs: readonly ProjektDef[], name: string) => defs.find(p => norm(p.name) === norm(name))
+
+/**
+ * Zu welchem Projekt eine Sitzung zählt: zuerst die Zuordnung von Hand, dann das Claude-Projekt,
+ * an dem sie hängt, zuletzt die Merkmale aus projekte.json in Titel, Repo und Worktree.
+ */
+export function projektVonSitzung(h: Herzschlag, defs: readonly ProjektDef[] = []): Zuordnung | undefined {
+  const hand = kurzText(h.zuordnung, NAME_LAENGE)
+  if (hand === KEIN_PROJEKT) return undefined
+  if (norm(hand)) {
+    const def = nachName(defs, hand)
+    return { name: def?.name ?? hand, def, wie: 'hand' }
+  }
+  const c = claudeProjektVon(h.claudeProjekt)
+  if (c) {
+    const def = (c.id ? defs.find(p => p.id === c.id) : undefined) ?? (c.name ? nachName(defs, c.name) : undefined)
+    return { name: def?.name ?? c.name ?? `Claude-Projekt ${c.id?.slice(0, 8)}`, def, wie: 'claude' }
+  }
+  const spuren = [h.titel, h.projekt, h.zweig].filter((x): x is string => typeof x === 'string').map(norm)
+  for (const def of defs)
+    for (const m of [def.name, ...(def.merkmale ?? [])]) {
+      const n = norm(m)
+      if (n.length >= 3 && spuren.some(s => s.includes(n))) return { name: def.name, def, wie: 'merkmal' }
+    }
+  return undefined
+}
+
+type Zeile = ReturnType<typeof ordnen>[number]
+export type ProjektZeile = { name: string; def?: ProjektDef; zeilen: Zeile[]; lage?: Lage }
+
+/**
+ * Projekte in der Reihenfolge der Datei, danach die, die nur eine Sitzung kennt; jedes mit seinen
+ * Sitzungen (schon geordnet) und der dringendsten Lage. `vonSitzung`: Kennung → Projektname.
+ */
+export function projekteOrdnen(defs: readonly ProjektDef[], zeilen: readonly Zeile[]) {
+  const nach = new Map<string, ProjektZeile>()
+  for (const def of defs) nach.set(norm(def.name), { name: def.name, def, zeilen: [] })
+  const vonSitzung = new Map<string, string>()
+  for (const z of zeilen) {
+    const p = projektVonSitzung(z.h, defs)
+    if (!p) continue
+    let e = nach.get(norm(p.name))
+    if (!e) {
+      e = { name: p.name, zeilen: [] }
+      nach.set(norm(p.name), e)
+    }
+    e.zeilen.push(z)
+    vonSitzung.set(z.h.id, e.name)
+  }
+  const projekte = [...nach.values()].map(p => ({ ...p, lage: p.zeilen[0]?.lage }))
+  return { projekte, vonSitzung }
+}
+
+export const projektKopfVon = (p: ProjektZeile) => `▸ ${p.name}${p.def?.status ? ` · ${p.def.status}` : ''}`
+
+/** Frist und Sitzungen in einer Zeile; die Farbe kommt von der Frist. */
+export const projektLageVon = (p: ProjektZeile, jetzt: number) => {
+  const frist = fristVon(p.def?.bis, jetzt)
+  const sitzungen = p.zeilen.length ? kopfVon(p.zeilen) : 'keine Sitzung auf diesem Mac'
+  return { text: frist ? `${frist.text} · ${sitzungen}` : sitzungen, farbe: frist?.farbe }
+}
+
+/** Bricht nach Wörtern um, höchstens `n` Zeilen, jede zwei Zeichen eingerückt; der Rest endet mit „…“. */
+export function umbrechen(t: string, breite: number, n: number): string[] {
+  const zeilen: string[] = []
+  let z = ''
+  for (const w of einzeilig(t).split(' ')) {
+    if (z && z.length + 1 + w.length > breite - 2) {
+      zeilen.push(z)
+      z = w
+    } else z = z ? `${z} ${w}` : w
+  }
+  if (z) zeilen.push(z)
+  if (zeilen.length > n) zeilen.splice(n - 1, zeilen.length, zeilen.slice(n - 1).join(' '))
+  return zeilen.map(x => kuerzen(`  ${x}`, breite))
+}
+
 // Zustand dieser Sitzung. Ein Neuladen des Mods setzt ihn zurück; register() setzt ihn ebenfalls.
 let cfg: Einstellungen = { zeigeAuftrag: true, ruhigAbMs: 15 * 60_000, beimStartOeffnen: true, ordner: '' }
 /** Laufende Werkzeuge; `freigabeSeit`, solange eines auf eine Freigabe wartet. */
@@ -395,6 +595,11 @@ const gesehen = new Set<string>()
 let hintergrund: Herzschlag['hintergrund']
 /** Der laufende Zug hat mit einem Abschluss geendet: dann ist nichts mehr offen, worauf er wartet. */
 let abschlussImZug = false
+/** Name des Claude-Projekts dieser Sitzung, aus dem Systemprompt. */
+let projektName: string | undefined
+/** projekte.json, zuletzt gelesen: der Text und was daraus wurde. */
+let projekteRoh: string | undefined
+let projekteGelesen: ReturnType<typeof projekteAus> = { projekte: [] }
 
 function spurZuruecksetzen() {
   titel = undefined
@@ -590,7 +795,9 @@ const zeitpunkt = (t: unknown): t is number => typeof t === 'number' && Number.i
  * Seit wann eine Sitzung beim Start ruht. Ein bloßes Öffnen ist kein Zug: Die alte Herzschlag-Datei
  * oder die letzte Antwort im Protokoll gibt die Zeit vor. Nur eine neue Sitzung beginnt jetzt.
  */
-async function ruhtSeit($: Api, id: string, jetzt: number): Promise<{ seit: number; auftrag?: string }> {
+type Ruht = Pick<Herzschlag, 'auftrag' | 'zuordnung' | 'claudeProjekt'> & { seit: number }
+
+async function ruhtSeit($: Api, id: string, jetzt: number): Promise<Ruht> {
   let alt: Herzschlag | undefined
   try {
     const ordner = await ordnerHolen($)
@@ -603,7 +810,10 @@ async function ruhtSeit($: Api, id: string, jetzt: number): Promise<{ seit: numb
     // keine alte Datei
   }
   const auftrag = cfg.zeigeAuftrag && typeof alt?.auftrag === 'string' ? alt.auftrag : undefined
-  const fertig = (t: number) => ({ seit: Math.min(t, jetzt), auftrag })
+  // Projekt-Zuordnung und Claude-Projekt überstehen ein Neuladen und das Wiederöffnen.
+  const zuordnung = kurzText(alt?.zuordnung, NAME_LAENGE) || undefined
+  const claudeProjekt = claudeProjektVon(alt?.claudeProjekt)
+  const fertig = (t: number): Ruht => ({ seit: Math.min(t, jetzt), auftrag, zuordnung, claudeProjekt })
   if (alt?.status === 'wartet' && zeitpunkt(alt.statusSeit)) return fertig(alt.statusSeit)
   if (alt?.status === 'arbeitet' && zeitpunkt(alt.zuletzt)) return fertig(alt.zuletzt)
   const antwort = await letzteAntwort($, id).catch(() => undefined)
@@ -613,14 +823,21 @@ async function ruhtSeit($: Api, id: string, jetzt: number): Promise<{ seit: numb
 }
 
 async function anfangen($: Api, id: string, jetzt: number): Promise<Herzschlag> {
-  const [ordner, repo, modell, oberflaeche, host, ruht] = await Promise.all([
+  const [ordner, repo, modell, oberflaeche, host, projektId, ruht] = await Promise.all([
     $.session.cwd(),
     $.session.repo().catch(() => null),
     $.session.model().catch(() => undefined),
     $.session.surface().catch(() => null),
     $.env.get('CLAUDE_CODE_HOST_SESSION_ID').catch(() => undefined),
-    ruhtSeit($, id, jetzt).catch(() => ({ seit: jetzt, auftrag: undefined })),
+    $.env.get('CLAUDE_PROJECT_UUID').catch(() => undefined),
+    ruhtSeit($, id, jetzt).catch((): Ruht => ({ seit: jetzt })),
   ])
+  // Die Kennung kommt aus der Umgebung, der Name aus dem Systemprompt (auch aus der alten Datei).
+  const pid = projektId && PROJEKT_ID.test(projektId) ? projektId.toLowerCase() : undefined
+  const alt = ruht.claudeProjekt
+  const claudeProjekt = pid
+    ? { id: pid, ...(alt?.name && (!alt.id || alt.id === pid) ? { name: alt.name } : {}) }
+    : alt
   return {
     v: 1,
     id,
@@ -633,6 +850,8 @@ async function anfangen($: Api, id: string, jetzt: number): Promise<Herzschlag> 
     auftrag: ruht.auftrag,
     oberflaeche: oberflaeche ?? undefined,
     hostId: host && HOST_ID.test(host) ? host : undefined,
+    zuordnung: ruht.zuordnung,
+    claudeProjekt,
   }
 }
 
@@ -664,6 +883,8 @@ async function schreibenJetzt($: Api, aenderung: Partial<Herzschlag>) {
     zuletzt: jetzt,
   }
   if (aenderung.status && aenderung.status !== vorher) eigene.statusSeit = jetzt
+  if (projektName && eigene.claudeProjekt?.name !== projektName)
+    eigene.claudeProjekt = { ...eigene.claudeProjekt, name: projektName }
   await $.fs.write(dateiVon(ordner, id), JSON.stringify(eigene))
 }
 
@@ -714,6 +935,24 @@ function statuszeileSetzen($: Api, zeilen: readonly { lage: Lage }[]) {
   void Promise.resolve($.ui.status(text)).catch(() => {})
 }
 
+/** Liest projekte.json; ist der Text gleich geblieben, gilt das letzte Ergebnis. */
+async function projekteLesen($: Api, pfad: string, d: FsEntry): Promise<ReturnType<typeof projekteAus>> {
+  const zuGross = { projekte: [], fehler: `${PROJEKTE_DATEI} ist größer als ${PROJEKTE_MAX_BYTES / 1024} KB.` }
+  if (!d.isLink && d.size > PROJEKTE_MAX_BYTES) return zuGross
+  let roh: string
+  try {
+    roh = await $.fs.read(pfad)
+  } catch {
+    return { projekte: [] } // gerade weg oder nicht lesbar: beim nächsten Takt
+  }
+  if (roh.length > PROJEKTE_MAX_BYTES) return zuGross
+  if (roh !== projekteRoh) {
+    projekteRoh = roh
+    projekteGelesen = projekteAus(roh)
+  }
+  return projekteGelesen
+}
+
 async function lesen($: Api) {
   const ordner = await ordnerHolen($)
   const jetzt = await $.clock.now()
@@ -734,7 +973,13 @@ async function lesen($: Api) {
   const liste: Herzschlag[] = []
   const weg: string[] = []
   const marken: { pfad: string; id: string; seit: number; alt: boolean }[] = []
+  let projekteDatei: FsEntry | undefined
   for (const d of eintraege) {
+    // Die Projektdatei darf ein Verweis sein (etwa auf eine Datei, die eine andere Sitzung pflegt).
+    if (d.name === PROJEKTE_DATEI) {
+      if (d.kind === 'file' || d.isLink) projekteDatei = d
+      continue
+    }
     if (d.kind !== 'file' || d.isLink || d.size > EIGEN_MAX_BYTES) continue
     const pfad = `${ordner}/${d.name}`
     const alt = jetzt - d.mtimeMs > AUFRAEUMEN_NACH_MS
@@ -774,10 +1019,45 @@ async function lesen($: Api) {
     else if (m.alt && !s) weg.push(m.pfad)
     else if (m.seit > 0) stumm[m.id] = m.seit
   }
-  stand = { liste, ...basis, ...(Object.keys(stumm).length ? { stumm } : {}) }
+  const projekte = projekteDatei ? await projekteLesen($, `${ordner}/${PROJEKTE_DATEI}`, projekteDatei) : { projekte: [] }
+  stand = {
+    liste,
+    ...basis,
+    ...(Object.keys(stumm).length ? { stumm } : {}),
+    ...(projekte.projekte.length ? { projekte: projekte.projekte } : {}),
+    ...(projekte.fehler ? { projekteFehler: projekte.fehler } : {}),
+  }
   await update($, radar, () => stand)
   statuszeileSetzen($, ordnen(liste, jetzt, cfg.ruhigAbMs, stumm))
   if (raeumen) await aufraeumen($, weg, jetzt)
+}
+
+/**
+ * `/sitzungsradar projekt NAME` ordnet diese Sitzung von Hand einem Projekt zu, `projekt -` keinem;
+ * `projekt` ohne Namen hebt das auf, dann gelten wieder Claude-Projekt und Merkmale.
+ */
+async function zuordnen($: Api, eingabe: string): Promise<string> {
+  await lesen($).catch(() => {})
+  const defs = stand.projekte ?? []
+  const wunsch = kurzText(eingabe, NAME_LAENGE)
+  const bekannt = defs.length
+    ? `Bekannt: ${defs.map(p => p.name).join(', ')}.`
+    : `${PROJEKTE_DATEI} kennt noch kein Projekt.`
+  if (wunsch && wunsch !== KEIN_PROJEKT && !norm(wunsch)) return `„${wunsch}“ ist kein Projektname. ${bekannt}`
+  const zuordnung = !wunsch ? undefined : wunsch === KEIN_PROJEKT ? KEIN_PROJEKT : (nachName(defs, wunsch)?.name ?? wunsch)
+  await schreiben($, { zuordnung })
+  await lesen($).catch(() => {})
+  if (zuordnung === KEIN_PROJEKT)
+    return 'Diese Sitzung zählt jetzt zu keinem Projekt. „/sitzungsradar projekt“ ohne Namen hebt das auf.'
+  if (!zuordnung) {
+    const p = eigene ? projektVonSitzung(eigene, defs) : undefined
+    return p
+      ? `Diese Sitzung zählt wieder automatisch, gerade zu ▸ ${p.name}.`
+      : `Diese Sitzung zählt wieder automatisch, gerade zu keinem Projekt. ${bekannt}`
+  }
+  if (nachName(defs, zuordnung)) return `Diese Sitzung zählt jetzt zu ▸ ${zuordnung}.`
+  const ordner = await ordnerHolen($)
+  return `Diese Sitzung zählt jetzt zu ▸ ${zuordnung}. ${PROJEKTE_DATEI} kennt das Projekt noch nicht; Status, Frist und Stand trägst du dort ein${ordner ? ` (${ordner}/${PROJEKTE_DATEI})` : ''}. ${bekannt}`
 }
 
 function oeffnen($: Api) {
@@ -798,12 +1078,16 @@ export const register: Register = (on, options) => {
   zaehler = 0
   hintergrund = undefined
   abschlussImZug = false
+  projektName = undefined
+  projekteRoh = undefined
+  projekteGelesen = { projekte: [] }
   spurZuruecksetzen()
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'sitzungsradar',
-      description: 'Zeigt alle gerade laufenden Claude-Code-Sitzungen über alle Projekte',
+      description:
+        'Zeigt laufende Claude-Code-Sitzungen und Projekte; „projekt NAME“ ordnet diese Sitzung einem Projekt zu',
     })
     schreibTakt?.cancel()
     leseTakt?.cancel()
@@ -821,14 +1105,31 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'sitzungsradar' }, async $ => {
+  on('command.run', { command: 'sitzungsradar' }, async ($, e) => {
+    const befehl = einzeilig(typeof e.args === 'string' ? e.args : '').match(/^projekt(?:\s+(.*))?$/i)
+    if (befehl) return { text: await zuordnen($, befehl[1] ?? '') }
     await lesen($).catch(() => {})
     const platz = await oeffnen($)
     const zeilen = ordnen(stand.liste, stand.gelesen, cfg.ruhigAbMs, stand.stumm)
+    const { projekte, vonSitzung } = projekteOrdnen(stand.projekte ?? [], zeilen)
+    const marke = (h: Herzschlag) => (vonSitzung.has(h.id) ? ` · ▸ ${vonSitzung.get(h.id)}` : '')
     const text = [
       `${TITEL}: ${zeilen.length ? kopfVon(zeilen) : 'keine Sitzung gemeldet'}`,
+      ...(stand.projekteFehler ? [`! ${stand.projekteFehler}`] : []),
+      ...(projekte.length
+        ? [
+            '',
+            'Projekte:',
+            ...projekte.flatMap(p => [
+              `${projektKopfVon(p)} · ${projektLageVon(p, stand.gelesen).text}`,
+              ...(p.def?.stand ? [`   Stand: ${p.def.stand}`] : []),
+            ]),
+            '',
+            'Sitzungen:',
+          ]
+        : []),
       ...zeilen.flatMap(({ h, lage, gestellt }) => [
-        `${ZEICHEN[lage]} ${anzeigeVon(h)}${h.id === stand.eigeneId ? ' (diese Sitzung)' : ''}: ${zustandVon(h, lage, stand.gelesen, gestellt)}`,
+        `${ZEICHEN[lage]} ${anzeigeVon(h)}${h.id === stand.eigeneId ? ' (diese Sitzung)' : ''}: ${zustandVon(h, lage, stand.gelesen, gestellt)}${marke(h)}`,
         ...(h.titel ? [`   ${herkunftVon(h)}`] : []),
         ...abschnittVon(h, 200).map(z => ` ${z}`),
         ...(hatSprung(h, stand.eigeneId) && h.hostId ? [`   Öffnen: ${linkVon(h.hostId)}`] : []),
@@ -876,6 +1177,17 @@ export const register: Register = (on, options) => {
       await schreiben($)
     }
     return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Hängt die Sitzung an einem Claude-Projekt, nennt der Systemprompt seinen Namen.
+  on('prompt.compose', async ($, e, next) => {
+    const r = await next(e)
+    const name = projektAusPrompt(r?.sections)
+    if (name && name !== projektName) {
+      projektName = name
+      void schreiben($)
+    }
+    return r
   }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
@@ -936,6 +1248,7 @@ export const register: Register = (on, options) => {
     const breite = Math.max(20, e.props.bodyColumns ?? 40)
     const ruhigAb = r.ruhigAbMs ?? 15 * 60_000
     const zeilen = ordnen(r.liste, r.gelesen, ruhigAb, r.stumm)
+    const { projekte, vonSitzung } = projekteOrdnen(r.projekte ?? [], zeilen)
     const kurz = breite < 50
     const kopf = (s: Herzschlag, lage: Lage, platz: number) => (
       <Text color={FARBE[lage]} dimColor={lage === 'ruhig'}>
@@ -950,6 +1263,30 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         <Text dimColor>{kuerzen(zeilen.length ? kopfVon(zeilen) : 'Läuft gerade', breite)}</Text>
         {r.fehler && <Text color="error">{r.fehler}</Text>}
+        {r.projekteFehler && <Text color="error">{r.projekteFehler}</Text>}
+        {projekte.length > 0 && (
+          <Box flexDirection="column">
+            <Text> </Text>
+            <Text bold>PROJEKTE</Text>
+            {projekte.map(p => {
+              const l = projektLageVon(p, r.gelesen)
+              return (
+                <Box flexDirection="column">
+                  <Text color={p.lage && FARBE[p.lage]} dimColor={!p.lage || p.lage === 'ruhig'}>
+                    {kuerzen(projektKopfVon(p), breite)}
+                  </Text>
+                  <Text color={l.farbe} dimColor={!l.farbe}>
+                    {kuerzen(`  ${l.text}`, breite)}
+                  </Text>
+                  {p.def?.stand &&
+                    umbrechen(p.def.stand, breite, 2).map(z => <Text dimColor>{z}</Text>)}
+                </Box>
+              )
+            })}
+            <Text> </Text>
+            <Text bold>SITZUNGEN</Text>
+          </Box>
+        )}
         {zeilen.length === 0 && !r.fehler && (
           <Text dimColor>
             Noch keine Sitzung gemeldet. Jede Sitzung mit diesem Mod erscheint hier, sobald sie startet.
@@ -1001,7 +1338,7 @@ export const register: Register = (on, options) => {
               )}
               <Text dimColor>
                 {kuerzen(
-                  `  ${zustandVon(s, lage, r.gelesen, gestellt)}${s.titel ? ` · ${herkunftVon(s)}` : ''}${s.modell ? ` · ${modellKurz(s.modell)}` : ''}`,
+                  `  ${zustandVon(s, lage, r.gelesen, gestellt)}${vonSitzung.has(s.id) ? ` · ▸ ${vonSitzung.get(s.id)}` : ''}${s.titel ? ` · ${herkunftVon(s)}` : ''}${s.modell ? ` · ${modellKurz(s.modell)}` : ''}`,
                   breite,
                 )}
               </Text>
