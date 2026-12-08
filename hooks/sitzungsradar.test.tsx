@@ -6,17 +6,22 @@ import {
   abschnittVon,
   dauer,
   ersterSatz,
+  fristVon,
   gestelltVon,
   hintergrundVon,
   kopfVon,
   lageVon,
   letzteAntwortAus,
   ordnen,
+  projektAusPrompt,
+  projekteAus,
   projektVon,
+  projektVonSitzung,
   protokollAuswerten,
   schrittVon,
   spurWeiter,
   type Spur,
+  umbrechen,
   zustandVon,
 } from './register'
 
@@ -753,4 +758,268 @@ test('gestellt gilt nur, solange die Sitzung nicht arbeitet und ihr Status bleib
   const zeilen = ordnen([h, arbeitet], JETZT, 900_000, stumm)
   expect(zeilen.map(z => z.gestellt)).toEqual([false, true])
   expect(kopfVon(zeilen)).toBe('2 Sitzungen · 1 arbeitet')
+})
+
+// ---- Projekte (seit 0.3.0) ---------------------------------------------------------------
+
+const PROJEKTE = `${ORDNER}/projekte.json`
+const projekteDatei = (projekte: unknown) => ({ text: JSON.stringify({ v: 1, projekte }), mtimeMs: JETZT - 3_600_000 })
+type Testmotor = Parameters<Extract<Parameters<typeof test>[1], (...a: any) => any>>[0]
+const befehl = ($: Testmotor, args: string) =>
+  $.command.run({
+    command: 'sitzungsradar',
+    args,
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 200 },
+  })
+
+test('projekte.json: Liste, Fehler und Hinweise', () => {
+  expect(
+    projekteAus(
+      JSON.stringify({
+        projekte: [
+          {
+            name: ' Kundenportal ',
+            status: 'Pilot',
+            bis: '2027-01-25',
+            stand: 'Anmeldung steht,\n Zahlung fehlt',
+            merkmale: ['portal-web', 'ab', 7],
+            id: '0A1B2C3D-0000',
+          },
+        ],
+      }),
+    ),
+  ).toEqual({
+    projekte: [
+      {
+        name: 'Kundenportal',
+        status: 'Pilot',
+        stand: 'Anmeldung steht, Zahlung fehlt',
+        bis: '2027-01-25',
+        merkmale: ['portal-web'],
+        id: '0a1b2c3d-0000',
+      },
+    ],
+  })
+  // Gleich die Liste geht auch.
+  expect(projekteAus('[{"name": "Rechnungslauf"}]')).toEqual({ projekte: [{ name: 'Rechnungslauf' }] })
+  expect(projekteAus('{')).toEqual({ projekte: [], fehler: 'projekte.json ist kein gültiges JSON.' })
+  expect(projekteAus('{"liste": []}')).toEqual({
+    projekte: [],
+    fehler: 'projekte.json: erwartet {"projekte": [{"name": "…"}]}.',
+  })
+  expect(projekteAus('[{"name": "Kundenportal", "bis": "2027-02-30"}, {"name": "kundenportal"}, {}, 3]')).toEqual({
+    projekte: [{ name: 'Kundenportal' }],
+    fehler: 'projekte.json: „Kundenportal“: Frist „2027-02-30“ ist kein Datum (JJJJ-MM-TT); 3 Einträge ohne Namen oder doppelt.',
+  })
+})
+
+test('Frist in Worten, nach Kalendertagen', () => {
+  // JETZT ist der 15.01.2027.
+  expect(fristVon('2027-01-25', JETZT)).toEqual({ text: 'noch 10 Tage (bis 25.01.)' })
+  expect(fristVon('2027-01-18', JETZT)).toEqual({ text: 'noch 3 Tage (bis 18.01.)', farbe: 'warning' })
+  expect(fristVon('2027-01-16', JETZT)).toEqual({ text: 'Frist morgen (16.01.)', farbe: 'warning' })
+  expect(fristVon('2027-01-15', JETZT)).toEqual({ text: 'Frist heute (15.01.)', farbe: 'warning' })
+  expect(fristVon('2027-01-14', JETZT)).toEqual({ text: 'Frist seit 1 Tag vorbei (14.01.)', farbe: 'error' })
+  expect(fristVon('2026-12-21', JETZT)).toEqual({ text: 'Frist seit 25 Tagen vorbei (21.12.2026)', farbe: 'error' })
+  expect(fristVon('2026-12-21', new Date(2026, 11, 8, 10, 0).getTime())).toEqual({ text: 'noch 13 Tage (bis 21.12.)' })
+  expect(fristVon('2027-13-01', JETZT)).toBe(undefined)
+  expect(fristVon(undefined, JETZT)).toBe(undefined)
+})
+
+test('Projektname aus dem Systemprompt', () => {
+  expect(
+    projektAusPrompt([
+      { text: 'Du bist ein Helfer.' },
+      { text: 'Vorher.\nThis session is attached to the Project **"Kundenportal"**. Its files are …' },
+    ]),
+  ).toBe('Kundenportal')
+  expect(projektAusPrompt([{ text: 'This session is attached to the Project **""**.' }])).toBe(undefined)
+  expect(projektAusPrompt([{ text: 7 }, { text: 'nichts' }])).toBe(undefined)
+  expect(projektAusPrompt(undefined)).toBe(undefined)
+})
+
+test('Zuordnung: von Hand, dann Claude-Projekt, dann Merkmale', () => {
+  const defs = [
+    { name: 'Kundenportal', merkmale: ['portal-web'], id: '0a1b2c3d-0000' },
+    { name: 'Rechnungslauf', merkmale: ['billing'] },
+  ]
+  const von = (teil: Partial<Herzschlag>) => {
+    const p = projektVonSitzung(schlag({ id: 'a', projekt: 'website', ...teil }), defs)
+    return p && `${p.name} (${p.wie}${p.def ? '' : ', unbekannt'})`
+  }
+  expect(von({ zuordnung: 'rechnungslauf', claudeProjekt: { name: 'Kundenportal' } })).toBe('Rechnungslauf (hand)')
+  expect(von({ zuordnung: 'Lagerapp' })).toBe('Lagerapp (hand, unbekannt)')
+  expect(von({ zuordnung: '-', projekt: 'portal-web', claudeProjekt: { name: 'Kundenportal' } })).toBe(undefined)
+  expect(von({ claudeProjekt: { id: '0A1B2C3D-0000' } })).toBe('Kundenportal (claude)')
+  expect(von({ claudeProjekt: { name: 'KUNDENPORTAL' }, projekt: 'billing' })).toBe('Kundenportal (claude)')
+  expect(von({ claudeProjekt: { name: 'Forschung' } })).toBe('Forschung (claude, unbekannt)')
+  expect(von({ claudeProjekt: { id: 'ffffffff-1111' } })).toBe('Claude-Projekt ffffffff (claude, unbekannt)')
+  expect(von({ projekt: 'portal-web' })).toBe('Kundenportal (merkmal)')
+  expect(von({ titel: 'Billing-Fehler beheben' })).toBe('Rechnungslauf (merkmal)')
+  expect(von({ zweig: 'rechnungslauf-fix' })).toBe('Rechnungslauf (merkmal)')
+  expect(von({})).toBe(undefined)
+  expect(projektVonSitzung(schlag({ id: 'a', projekt: 'portal-web' }))).toBe(undefined)
+})
+
+test('Umbrechen nach Wörtern, höchstens n Zeilen', () => {
+  expect(umbrechen('eins zwei drei vier fuenf', 14, 2)).toEqual(['  eins zwei', '  drei vier f…'])
+  expect(umbrechen('kurz', 14, 2)).toEqual(['  kurz'])
+})
+
+test('das Panel zeigt PROJEKTE mit Status, Frist, Stand und Sitzungen', async ($, on) => {
+  welt(on, {
+    [PROJEKTE]: projekteDatei([
+      {
+        name: 'Kundenportal',
+        status: 'Pilot',
+        bis: '2027-01-25',
+        stand: 'Anmeldung steht, Zahlung fehlt',
+        merkmale: ['portal-web'],
+      },
+      { name: 'Rechnungslauf', status: 'ruht' },
+    ]),
+    [`${ORDNER}/a.json`]: datei(
+      schlag({
+        id: 'a',
+        projekt: 'portal-web',
+        status: 'arbeitet',
+        statusSeit: JETZT - 125_000,
+        werkzeug: { name: 'Bash', seit: JETZT - 5_000, anzahl: 1 },
+      }),
+    ),
+    [`${ORDNER}/b.json`]: datei(schlag({ id: 'b', projekt: 'lager-app', claudeProjekt: { name: 'Forschung' } })),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Sitzungen ·/ }))?.text).toBe('3 Sitzungen · 2 warten · 1 arbeitet')
+  expect(Boolean(await ui.find({ type: 'Text', text: /^PROJEKTE$/ }))).toBe(true)
+  expect(Boolean(await ui.find({ type: 'Text', text: /^SITZUNGEN$/ }))).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /▸ Kundenportal/ }))?.text).toBe('▸ Kundenportal · Pilot')
+  expect((await ui.find({ type: 'Text', text: /noch 10 Tage/ }))?.text).toBe(
+    '  noch 10 Tage (bis 25.01.) · 1 Sitzung · 1 arbeitet',
+  )
+  expect((await ui.find({ type: 'Text', text: /Zahlung/ }))?.text).toBe('  Anmeldung steht, Zahlung fehlt')
+  expect((await ui.find({ type: 'Text', text: /▸ Rechnungslauf/ }))?.text).toBe('▸ Rechnungslauf · ruht')
+  expect((await ui.find({ type: 'Text', text: /keine Sitzung auf/ }))?.text).toBe('  keine Sitzung auf diesem Mac')
+  // Ein Claude-Projekt, das projekte.json nicht kennt, steht trotzdem da.
+  expect((await ui.find({ type: 'Text', text: /▸ Forschung$/ }))?.text).toBe('▸ Forschung')
+  expect((await ui.find({ type: 'Text', text: /arbeitet seit/ }))?.text).toBe(
+    '  arbeitet seit 2 min · Bash · ▸ Kundenportal',
+  )
+  expect((await ui.find({ type: 'Text', text: /radar-test/ }))?.text).toBe('○ website › radar-test  (diese Sitzung)')
+  await ui.unmount()
+
+  const r = await befehl($, '')
+  expect(r.text).toContain(
+    [
+      'Projekte:',
+      '▸ Kundenportal · Pilot · noch 10 Tage (bis 25.01.) · 1 Sitzung · 1 arbeitet',
+      '   Stand: Anmeldung steht, Zahlung fehlt',
+      '▸ Rechnungslauf · ruht · keine Sitzung auf diesem Mac',
+      '▸ Forschung · 1 Sitzung · 1 wartet',
+      '',
+      'Sitzungen:',
+    ].join('\n'),
+  )
+  expect(r.text).toContain('● portal-web: arbeitet seit 2 min · Bash · ▸ Kundenportal')
+})
+
+test('eine kaputte projekte.json meldet sich, die Sitzungen bleiben', async ($, on) => {
+  welt(on, {
+    [PROJEKTE]: { text: '{"projekte": [', mtimeMs: JETZT },
+    [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'shop-relaunch' })),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /JSON/ }))?.text).toBe('projekte.json ist kein gültiges JSON.')
+  expect(Boolean(await ui.find({ type: 'Text', text: /^PROJEKTE$/ }))).toBe(false)
+  expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('○ shop-relaunch')
+  await ui.unmount()
+  expect((await befehl($, '')).text).toContain('! projekte.json ist kein gültiges JSON.')
+})
+
+test('/sitzungsradar projekt ordnet diese Sitzung zu, „-“ keinem, ohne Namen wieder automatisch', async ($, on) => {
+  const { dateien } = welt(on, {
+    [PROJEKTE]: projekteDatei([{ name: 'Kundenportal', merkmale: ['website'] }]),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  // Das Merkmal „website“ passt auf das Repo dieser Sitzung.
+  expect((await befehl($, '')).text).toContain('(diese Sitzung): wartet auf dich seit 0 s · ▸ Kundenportal')
+
+  expect((await befehl($, 'projekt -')).text).toBe(
+    'Diese Sitzung zählt jetzt zu keinem Projekt. „/sitzungsradar projekt“ ohne Namen hebt das auf.',
+  )
+  expect(eigenVon(dateien).zuordnung).toBe('-')
+  expect((await befehl($, '')).text).not.toContain('· ▸ Kundenportal')
+
+  expect((await befehl($, 'Projekt  Lagerapp')).text).toBe(
+    `Diese Sitzung zählt jetzt zu ▸ Lagerapp. projekte.json kennt das Projekt noch nicht; Status, Frist und Stand trägst du dort ein (${PROJEKTE}). Bekannt: Kundenportal.`,
+  )
+  expect(eigenVon(dateien).zuordnung).toBe('Lagerapp')
+  expect((await befehl($, '')).text).toContain('▸ Lagerapp · 1 Sitzung · 1 wartet')
+
+  expect((await befehl($, 'projekt kundenPORTAL')).text).toBe('Diese Sitzung zählt jetzt zu ▸ Kundenportal.')
+  expect(eigenVon(dateien).zuordnung).toBe('Kundenportal')
+
+  expect((await befehl($, 'projekt !!')).text).toBe('„!!“ ist kein Projektname. Bekannt: Kundenportal.')
+  expect(eigenVon(dateien).zuordnung).toBe('Kundenportal')
+
+  expect((await befehl($, 'projekt')).text).toBe('Diese Sitzung zählt wieder automatisch, gerade zu ▸ Kundenportal.')
+  expect(eigenVon(dateien).zuordnung).toBe(undefined)
+})
+
+test('die Zuordnung übersteht das Wiederöffnen', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/eigen.json`]: datei(
+      schlag({ id: 'eigen', projekt: 'website', zuordnung: 'Kundenportal', claudeProjekt: { name: 'Forschung' } }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).zuordnung).toBe('Kundenportal')
+  expect(eigenVon(dateien).claudeProjekt).toEqual({ name: 'Forschung' })
+})
+
+test('Claude-Projekt: Kennung aus der Umgebung, Name aus dem Systemprompt', async ($, on) => {
+  const { dateien } = welt(
+    on,
+    { [PROJEKTE]: projekteDatei([{ name: 'Kundenportal', status: 'Pilot', id: '0a1b2c3d-0000' }]) },
+    { CLAUDE_PROJECT_UUID: '0A1B2C3D-0000' },
+  )
+  on('prompt.compose', () => ({
+    sections: [
+      { id: 'kern', text: 'Du bist ein Helfer.', scope: 'session' as const },
+      { id: 'projekt', text: 'This session is attached to the Project **"Kundenportal (alt)"**.', scope: 'session' as const },
+    ],
+  }))
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).claudeProjekt).toEqual({ id: '0a1b2c3d-0000' })
+
+  const r = await $.prompt.compose({
+    tools: [],
+    model: 'claude-opus-5-5',
+    promptModel: 'claude-opus-5-5',
+    outputStyle: null,
+    traits: [],
+    surfaces: ['desktop'],
+  })
+  expect(r.sections.length).toBe(2)
+  await bis(() => eigenVon(dateien).claudeProjekt?.name !== undefined)
+  expect(eigenVon(dateien).claudeProjekt).toEqual({ id: '0a1b2c3d-0000', name: 'Kundenportal (alt)' })
+
+  // Die Kennung passt zu projekte.json, der Name dort gilt.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /▸ Kundenportal/ }))?.text).toBe('▸ Kundenportal · Pilot')
+  expect((await ui.find({ type: 'Text', text: /wartet auf dich/ }))?.text).toBe(
+    '  wartet auf dich seit 0 s · ▸ Kundenportal · opus-5-5',
+  )
+  await ui.unmount()
+})
+
+test('eine Kennung, die keine ist, zählt nicht', async ($, on) => {
+  const { dateien } = welt(on, {}, { CLAUDE_PROJECT_UUID: '../../etc' })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).claudeProjekt).toBe(undefined)
 })
