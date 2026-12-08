@@ -5,3 +5,5 @@
 .github          export-ignore
 .gitattributes   export-ignore
 .gitignore       export-ignore
+tests            export-ignore
+docs/intern      export-ignore

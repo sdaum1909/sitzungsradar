@@ -1,0 +1,46 @@
+# Abnahme des Sitzungsradars auf Linux und macOS: tests/abnahme.sh
+# (Manifeste, Version und Tag, validate, Tests, Paket, Musterscan, Netz).
+name: Abnahme
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Gleiche Version wie lokal bei der Abnahme 0.3.0; beim Anheben im Bericht vermerken.
+  CLAUDE_CODE_VERSION: 2.1.335
+
+jobs:
+  abnahme:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # ganzer Verlauf und Tags: Versionsprüfung und Musterscan über die Commit-Nachrichten
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Claude Code installieren
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: Abnahme
+        run: tests/abnahme.sh --ci --arbeit "$RUNNER_TEMP/abnahme"
+
+      - name: Diagnose bei Rot
+        if: failure()
+        run: |
+          cat "$RUNNER_TEMP/abnahme/ABNAHME.md" || true
+          tail -n 40 "$RUNNER_TEMP/abnahme/validate.txt" "$RUNNER_TEMP/abnahme/test.txt" || true

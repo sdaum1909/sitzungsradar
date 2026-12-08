@@ -4,6 +4,64 @@ Alle nennenswerten Änderungen am Sitzungsradar. Die Versionsnummern folgen
 [Semantic Versioning](https://semver.org/lang/de/); die Fassung im Manifest
 (`.claude-plugin/plugin.json`) und der Git-Tag stimmen immer überein.
 
+## [0.3.0] – 2026-12-08
+
+### Neu
+- Bereich **PROJEKTE** über den Sitzungen: jedes Projekt mit Status, Frist in Worten („noch 13 Tage“,
+  gelb ab drei Tagen vorher, rot wenn vorbei), Stand (höchstens zwei Zeilen) und den Sitzungen, die daran
+  arbeiten. Der Projektname trägt die Farbe seiner dringendsten Sitzung; ohne Sitzung steht dort
+  „keine Sitzung auf diesem Mac“. Die Sitzungen folgen unter **SITZUNGEN**, jede mit `▸ Projekt` hinter
+  ihrem Zustand.
+- Die Projekte stehen in `projekte.json` im Herzschlag-Ordner (auch als Symlink). Das Radar liest sie nur.
+  Ist sie kaputt, nennt das Panel den Fehler und zeigt die Sitzungen weiter.
+- `/sitzungsradar projekt NAME` ordnet die Sitzung einem Projekt zu, `projekt -` keinem, `projekt` ohne
+  Namen gibt sie der Automatik zurück. Die Zuordnung übersteht einen Neustart der Sitzung.
+- Automatische Zuordnung: Läuft die Sitzung in einem Projekt von Claude Code, gilt dieses (Kennung aus
+  `CLAUDE_PROJECT_UUID`, Name aus der Projektzeile des Systemprompts). Sonst zählen die `merkmale` eines
+  Projekts, gefunden im Namen der Sitzung, im Repo oder im Zweig.
+- `/sitzungsradar` schreibt die Projekte über die Sitzungen in den Chat.
+
+### Intern
+- Herzschlag-Felder `zuordnung` und `claudeProjekt` (`{ id, name }`). Ältere Panels übergehen sie.
+- Ein `prompt.compose`-Hook liest nur die Projektzeile und gibt die Abschnitte unverändert weiter.
+- Elf neue Tests (32 insgesamt).
+
+## [0.2.6] – 2026-12-02
+
+### Neu
+- Knopf „Ruhig stellen“ bei jeder Sitzung, die auf dich wartet (○ oder ◐), auch bei der eigenen: Die
+  Sitzung wird sofort blass und trägt „ruhig gestellt · still seit …“. Der Kopf zählt sie nicht mehr als
+  wartend. Sobald sie wieder arbeitet oder ihren Zustand wechselt, zeigt das Radar sie wie gewohnt.
+- Knopf „Zeigen“ an einer ruhig gestellten Sitzung holt sie sofort zurück.
+
+### Geändert
+- Eine Sitzung in der Desktop-App nur zu öffnen oder anzuklicken ist kein Zug mehr. Bisher startete das
+  ihren Prozess neu, und sie stand 15 Minuten lang als „wartet auf dich seit 0 min“ im Radar. Jetzt behält
+  sie die Zeit aus ihrer alten Datei (bei einer laufenden Sitzung den letzten Herzschlag), sonst die der
+  letzten Antwort in ihrem Protokoll. Den letzten Auftrag übernimmt sie ebenfalls.
+
+### Intern
+- Ruhig-Marke `<Kennung>.ruhig` (`{ v, id, statusSeit }`) neben dem Herzschlag. Überholte Marken räumt
+  das Radar weg, Marken ohne Sitzung nach 24 Stunden. Ältere Panels lesen nur `.json` und übergehen sie.
+- Acht neue Tests (21 insgesamt).
+
+## [0.2.5] – 2026-12-01
+
+### Neu
+- ◐ in Grün: Die Sitzung hat ihren Zug beendet, aber eigene Arbeit läuft im Hintergrund weiter
+  (ein Befehl, ein Subagent, ein Workflow oder ein geplanter Weckruf), und sie meldet sich danach
+  von selbst. Bisher stand dort ○, als wärst du schon dran. Die Zeile sagt „läuft im Hintergrund
+  seit … · <Aufgabe>“, bei mehreren Aufgaben mit „+N“. Der Kopf zählt sie als „im Hintergrund“.
+- Endet der Zug mit einer Abschluss-Zusammenfassung der Desktop-App, bleibt es bei ○: Dann ist der
+  Prozess fertig und der nächste Schritt deiner, auch wenn noch etwas läuft.
+- Nach der Ruhezeit (Standard 15 Minuten) wird ◐ blass wie jede ruhige Sitzung, mit dem Hinweis
+  „im Hintergrund: …“.
+
+### Intern
+- Herzschlag-Feld `hintergrund` (`{ text, anzahl }`) aus dem Stop-Signal von Claude Code
+  (`background_tasks`, `session_crons`). Das Radar übernimmt nur Beschreibung und Anzahl, nie eine
+  Befehlszeile. Ältere Panels übergehen das Feld und zeigen ○.
+
 ## [0.2.4] – 2026-12-01
 
 ### Verbessert

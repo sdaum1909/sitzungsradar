@@ -6,14 +6,22 @@ import {
   abschnittVon,
   dauer,
   ersterSatz,
+  fristVon,
+  gestelltVon,
+  hintergrundVon,
   kopfVon,
   lageVon,
+  letzteAntwortAus,
   ordnen,
+  projektAusPrompt,
+  projekteAus,
   projektVon,
+  projektVonSitzung,
   protokollAuswerten,
   schrittVon,
   spurWeiter,
   type Spur,
+  umbrechen,
   zustandVon,
 } from './register'
 
@@ -455,4 +463,563 @@ test('Aufgabenliste, Schritt und Abschnittszeilen', () => {
   expect(abschnittVon(fertig, 60)).toEqual(['  Abschnitt: Umsetzung · Stand: Seite ist live.'])
   expect(abschnittVon({ ...h, stand: 'Seite ist live.' }, 60)).toEqual(['  Abschnitt: Umsetzung · Schritt 2/4: Tests'])
   expect(abschnittVon(schlag({ id: 'z', projekt: 'P', stand: 'Nur Stand.' }), 60)).toEqual(['  Stand: Nur Stand.'])
+})
+
+test('Hintergrund: was nach dem Zug weiterläuft, und wie es sich zeigt (seit 0.2.5)', () => {
+  expect(hintergrundVon()).toBe(undefined)
+  expect(hintergrundVon([], [])).toBe(undefined)
+  expect(hintergrundVon([{ type: 'shell', description: 'Tests laufen' }])).toEqual({ text: 'Tests laufen', anzahl: 1 })
+  // Ohne Beschreibung der Name, dann die Art; Weckrufe zählen mit.
+  expect(
+    hintergrundVon([{ type: 'subagent', description: '', agent_type: 'Explore' }, { type: 'shell', description: 'x' }], [
+      { recurring: false },
+    ]),
+  ).toEqual({ text: 'Explore', anzahl: 3 })
+  expect(hintergrundVon([{ type: 'workflow', description: '' }])).toEqual({ text: 'workflow', anzahl: 1 })
+  expect(hintergrundVon([], [{ recurring: false }])).toEqual({ text: 'Weckruf geplant', anzahl: 1 })
+  expect(hintergrundVon([], [{ recurring: false }, { recurring: true }])).toEqual({
+    text: 'wiederkehrender Weckruf',
+    anzahl: 2,
+  })
+  // Die Kürzungsmarke der Engine fällt weg, der Text bleibt einzeilig und kurz.
+  expect(hintergrundVon([{ type: 'shell', description: 'Bau\n  läuft... [+12 chars]' }])?.text).toBe('Bau läuft')
+  expect(hintergrundVon([{ type: 'shell', description: 'x'.repeat(300) }])?.text).toHaveLength(80)
+
+  const b = schlag({ id: 'b', projekt: 'P', statusSeit: JETZT - 60_000, hintergrund: { text: 'Tests laufen', anzahl: 2 } })
+  expect(lageVon(b, JETZT, 900_000)).toBe('hintergrund')
+  expect(zustandVon(b, 'hintergrund', JETZT)).toBe('läuft im Hintergrund seit 1 min · Tests laufen +1')
+  // Nach der Ruhezeit ist es ruhig, mit dem Hinweis dahinter.
+  const still = { ...b, statusSeit: JETZT - 1_200_000 }
+  expect(lageVon(still, JETZT, 900_000)).toBe('ruhig')
+  expect(zustandVon(still, 'ruhig', JETZT)).toBe('ruhig seit 20 min · im Hintergrund: Tests laufen +1')
+  // Arbeitet die Sitzung, zählt nur das.
+  expect(lageVon({ ...b, status: 'arbeitet' }, JETZT, 900_000)).toBe('arbeitet')
+
+  const zeilen = ordnen([b, schlag({ id: 'w', projekt: 'W' }), schlag({ id: 'a', projekt: 'A', status: 'arbeitet' })], JETZT, 900_000)
+  expect(zeilen.map(z => z.h.id)).toEqual(['w', 'a', 'b'])
+  expect(kopfVon(zeilen)).toBe('3 Sitzungen · 1 wartet · 1 arbeitet · 1 im Hintergrund')
+})
+
+test('das Panel zeigt ◐ für eine Sitzung, die auf ihren Hintergrund wartet', async ($, on) => {
+  welt(on, {
+    [`${ORDNER}/a.json`]: datei(
+      schlag({ id: 'a', projekt: 'shop-relaunch', hintergrund: { text: 'npm test', anzahl: 1 } }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 1 wartet · 1 im Hintergrund')
+    expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('◐ shop-relaunch')
+    expect((await ui.find({ type: 'Text', text: /Hintergrund seit/ }))?.text).toBe(
+      '  läuft im Hintergrund seit 1 min · npm test',
+    )
+    await ui.unmount()
+  }
+})
+
+test('das Stop-Signal setzt den Hintergrund, in beiden Reihenfolgen, und ein Abschluss hebt ihn auf', async ($, on) => {
+  const { dateien } = welt(on, {})
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('classic.Stop', () => ({}))
+  on('tool.call', () => ({ result: {} }))
+  on('session.end', () => ({ sessionId: 'eigen' }))
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const TESTS = [{ id: 'b1', type: 'shell', status: 'running', description: 'Tests laufen' }]
+  const stop = (aufgaben = TESTS, agent_id?: string) =>
+    $.classic.Stop({ stop_hook_active: false, background_tasks: aufgaben, session_crons: [], ...(agent_id ? { agent_id } : {}) })
+  const ende = (turnId: string) =>
+    $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+
+  // Stop vor turn.complete.
+  await $.turn.start({ text: 'Bau die Seite', turnId: 't1' })
+  await stop()
+  await ende('t1')
+  let eigen = eigenVon(dateien)
+  expect(eigen.status).toBe('wartet')
+  expect(eigen.hintergrund).toEqual({ text: 'Tests laufen', anzahl: 1 })
+  expect(lageVon(eigen, JETZT, 900_000)).toBe('hintergrund')
+
+  // Die Aufgabe ist fertig und weckt die Sitzung: neuer Zug, der Hintergrund ist weg, der Auftrag bleibt.
+  await $.turn.start({ text: '<task-notification>fertig</task-notification>', turnId: 't2' })
+  eigen = eigenVon(dateien)
+  expect(eigen.hintergrund).toBe(undefined)
+  expect(eigen.status).toBe('arbeitet')
+  expect(eigen.auftrag).toBe('Bau die Seite')
+
+  // turn.complete vor Stop.
+  await ende('t2')
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('wartet')
+  await stop()
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('hintergrund')
+
+  // Ein Stop ohne laufende Arbeit: die Sitzung wartet auf dich.
+  await $.turn.start({ text: 'Noch etwas', turnId: 't3' })
+  await stop([])
+  await ende('t3')
+  expect(eigenVon(dateien).hintergrund).toBe(undefined)
+
+  // Der Stop eines Subagenten zählt nicht für die Sitzung.
+  await stop(TESTS, 'agent-1')
+  expect(eigenVon(dateien).hintergrund).toBe(undefined)
+
+  // Mit Abschluss im Zug ist der Prozess fertig: ○, auch wenn noch etwas läuft.
+  await $.turn.start({ text: 'Und fertig', turnId: 't4' })
+  await $.tool.call({ tool: ABSCHLUSS, recap: 'Fertig. Nichts committet.', tool_use_id: 'toolu_9' } as never)
+  await stop()
+  await ende('t4')
+  eigen = eigenVon(dateien)
+  expect(eigen.hintergrund).toBe(undefined)
+  expect(lageVon(eigen, JETZT, 900_000)).toBe('wartet')
+
+  // Der nächste Zug ohne Abschluss gilt wieder für sich.
+  await $.turn.start({ text: 'Starte den Build', turnId: 't5' })
+  await stop()
+  await ende('t5')
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('hintergrund')
+
+  // Sitzungsende: der Herzschlag trägt keinen Hintergrund mehr.
+  await $.session.end({ reason: 'other', sessionId: 'eigen', resume: { id: 'eigen' } })
+  eigen = eigenVon(dateien)
+  expect(eigen.status).toBe('beendet')
+  expect(eigen.hintergrund).toBe(undefined)
+})
+
+/** Wartet, bis das Panel etwas zeigt (es zeichnet nach dem Lesen neu). */
+const bisSichtbar = async (fertig: () => Promise<boolean>) => {
+  for (let i = 0; i < 200 && !(await fertig()); i++) await new Promise<void>(r => setTimeout(() => r(), 1))
+}
+
+/** Eine Antwortzeile im Protokoll, wie Claude Code sie schreibt (seit 0.2.6 gelesen). */
+const antwort = (timestamp: string, isSidechain = false) =>
+  JSON.stringify({ type: 'assistant', isSidechain, timestamp, message: { content: [{ type: 'text', text: 'Fertig.' }] } })
+// JETZT ist 2027-01-15T08:00:00.000Z.
+const VOR_2H = '2027-01-15T06:00:00.000Z'
+const VOR_1MIN = '2027-01-15T07:59:00.000Z'
+
+test('Öffnen ist kein Zug: die Sitzung behält die Zeit aus ihrem alten Herzschlag (seit 0.2.6)', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/eigen.json`]: datei(
+      schlag({
+        id: 'eigen',
+        projekt: 'website',
+        statusSeit: JETZT - 3 * 3_600_000,
+        zuletzt: JETZT - 3 * 3_600_000,
+        auftrag: 'Bau die Seite',
+      }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const eigen = eigenVon(dateien)
+  expect(eigen.status).toBe('wartet')
+  expect(eigen.statusSeit).toBe(JETZT - 3 * 3_600_000)
+  expect(eigen.zuletzt).toBe(JETZT)
+  expect(eigen.auftrag).toBe('Bau die Seite')
+  expect(lageVon(eigen, JETZT, 900_000)).toBe('ruhig')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /radar-test/ }))?.text).toBe('· website › radar-test  (diese Sitzung)')
+  // Hinter der Lage steht das Modell der Sitzung.
+  expect((await ui.find({ type: 'Text', text: /ruhig seit/ }))?.text?.startsWith('  ruhig seit 3 h ·')).toBe(true)
+  await ui.unmount()
+})
+
+test('lief die Sitzung zuletzt, gilt ihr letzter Herzschlag', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/eigen.json`]: datei(
+      schlag({ id: 'eigen', projekt: 'website', status: 'arbeitet', statusSeit: JETZT - 900_000, zuletzt: JETZT - 600_000 }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).status).toBe('wartet')
+  expect(eigenVon(dateien).statusSeit).toBe(JETZT - 600_000)
+})
+
+test('ohne alten Herzschlag zählt die letzte Antwort im Protokoll, nie ein Subagent', async ($, on) => {
+  const { dateien } = welt(on, {
+    [PROTOKOLL]: {
+      text: [titelZeile('Seite bauen'), antwort(VOR_2H), antwort(VOR_1MIN, true), ''].join('\n'),
+      mtimeMs: JETZT - 60_000,
+    },
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).statusSeit).toBe(JETZT - 7_200_000)
+})
+
+test('eine neue Sitzung beginnt jetzt', async ($, on) => {
+  const { dateien } = welt(on, {})
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).statusSeit).toBe(JETZT)
+  expect(lageVon(eigenVon(dateien), JETZT, 900_000)).toBe('wartet')
+})
+
+test('letzte Antwort: jüngste Zeile des Hauptgesprächs, abgeschnittene Zeilen zählen nicht', () => {
+  const abgeschnitten = antwort(VOR_1MIN).slice(5)
+  expect(letzteAntwortAus([antwort(VOR_2H), antwort(VOR_1MIN, true), ''].join('\n'))).toBe(JETZT - 7_200_000)
+  expect(letzteAntwortAus([abgeschnitten, antwort(VOR_2H)].join('\n'))).toBe(JETZT - 7_200_000)
+  expect(letzteAntwortAus(abgeschnitten)).toBe(undefined)
+  expect(letzteAntwortAus(JSON.stringify({ type: 'assistant', message: {} }))).toBe(undefined)
+  expect(letzteAntwortAus(JSON.stringify({ type: 'user', timestamp: VOR_2H }))).toBe(undefined)
+  expect(letzteAntwortAus('')).toBe(undefined)
+})
+
+test('Ruhig stellen graut eine wartende Sitzung aus, Zeigen holt sie zurück (seit 0.2.6)', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'shop-relaunch' })),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 2 warten')
+  expect(Boolean(await ui.find({ key: 'ruhig-a' }))).toBe(true)
+  // Auch die eigene Sitzung lässt sich ruhig stellen.
+  expect(Boolean(await ui.find({ key: 'ruhig-eigen' }))).toBe(true)
+  expect(Boolean(await ui.find({ key: 'zeigen-a' }))).toBe(false)
+
+  await ui.press({ key: 'ruhig-a' })
+  await bisSichtbar(async () => Boolean(await ui.find({ key: 'zeigen-a' })))
+  expect(JSON.parse(dateien[`${ORDNER}/a.ruhig`]?.text ?? '{}')).toEqual({ v: 1, id: 'a', statusSeit: JETZT - 60_000 })
+  expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('· shop-relaunch')
+  expect((await ui.find({ type: 'Text', text: /ruhig gestellt/ }))?.text).toBe('  ruhig gestellt · still seit 1 min')
+  expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 1 wartet')
+  expect(Boolean(await ui.find({ key: 'ruhig-a' }))).toBe(false)
+
+  const r = await $.command.run({
+    command: 'sitzungsradar',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 200 },
+  })
+  expect(r.text).toContain('· shop-relaunch: ruhig gestellt · still seit 1 min')
+
+  await ui.press({ key: 'zeigen-a' })
+  await bisSichtbar(async () => Boolean(await ui.find({ key: 'ruhig-a' })))
+  expect(JSON.parse(dateien[`${ORDNER}/a.ruhig`]?.text ?? '{}')).toEqual({ v: 1, id: 'a', statusSeit: 0 })
+  expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('○ shop-relaunch')
+  expect((await ui.find({ type: 'Text', text: /Sitzungen/ }))?.text).toBe('2 Sitzungen · 2 warten')
+  expect(Boolean(await ui.find({ key: 'zeigen-a' }))).toBe(false)
+  await ui.unmount()
+})
+
+test('Marken: der nächste Zug hebt sie auf, ohne Sitzung gehen sie nach 24 h, fremde bleiben', async ($, on) => {
+  const ALT = JETZT - 25 * 60 * 60_000
+  const marke = (id: string, statusSeit: number) => JSON.stringify({ v: 1, id, statusSeit })
+  const { geloescht } = welt(on, {
+    // Die Sitzung hat seit dem Klick weitergearbeitet: die Marke ist überholt.
+    [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'Anfang', statusSeit: JETZT - 10_000 })),
+    [`${ORDNER}/a.ruhig`]: { text: marke('a', JETZT - 60_000), mtimeMs: JETZT - 60_000 },
+    // Seit dem Klick unverändert: bleibt ruhig.
+    [`${ORDNER}/b.json`]: datei(schlag({ id: 'b', projekt: 'Bestand' })),
+    [`${ORDNER}/b.ruhig`]: { text: marke('b', JETZT - 60_000), mtimeMs: JETZT - 60_000 },
+    // Keine Sitzung mehr, seit 25 h: weg. Keine Sitzung, aber frisch: bleibt.
+    [`${ORDNER}/weg.ruhig`]: { text: marke('weg', ALT), mtimeMs: ALT },
+    [`${ORDNER}/frisch.ruhig`]: { text: marke('frisch', JETZT - 60_000), mtimeMs: JETZT },
+    // Name passt nicht zur Kennung, halb geschrieben: fremd, bleibt.
+    [`${ORDNER}/kopie.ruhig`]: { text: marke('andere', ALT), mtimeMs: ALT },
+    [`${ORDNER}/halb.ruhig`]: { text: '{"v":1,"id":"ha', mtimeMs: ALT },
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  expect([...geloescht].sort()).toEqual([`${ORDNER}/a.ruhig`, `${ORDNER}/weg.ruhig`])
+  const r = await $.command.run({
+    command: 'sitzungsradar',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 200 },
+  })
+  expect(r.text).toContain('○ Anfang: wartet auf dich')
+  expect(r.text).toContain('· Bestand: ruhig gestellt · still seit 1 min')
+})
+
+test('gestellt gilt nur, solange die Sitzung nicht arbeitet und ihr Status bleibt', () => {
+  const h = schlag({ id: 'a', projekt: 'x' })
+  const stumm = { a: JETZT - 60_000 }
+  expect(gestelltVon(h, JETZT, 900_000, stumm)).toBe(true)
+  expect(lageVon(h, JETZT, 900_000, stumm)).toBe('ruhig')
+  expect(lageVon(h, JETZT, 900_000)).toBe('wartet')
+  expect(gestelltVon(h, JETZT, 900_000, { b: JETZT - 60_000 })).toBe(false)
+  // Ein neuer Status nach dem Klick hebt die Marke auf.
+  expect(gestelltVon(h, JETZT, 900_000, { a: JETZT - 120_000 })).toBe(false)
+  // Arbeit zeigt sich immer.
+  const arbeitet = schlag({ id: 'a', projekt: 'x', status: 'arbeitet' })
+  expect(gestelltVon(arbeitet, JETZT, 900_000, stumm)).toBe(false)
+  expect(lageVon(arbeitet, JETZT, 900_000, stumm)).toBe('arbeitet')
+  // Nach 15 min ist sie ohnehin ruhig, ohne Vermerk „gestellt“.
+  const still = schlag({ id: 'a', projekt: 'x', statusSeit: JETZT - 1_000_000 })
+  expect(gestelltVon(still, JETZT, 900_000, { a: still.statusSeit })).toBe(false)
+  expect(lageVon(still, JETZT, 900_000)).toBe('ruhig')
+  // Wer auf den eigenen Hintergrund wartet, lässt sich auch ruhig stellen.
+  const hinten = schlag({ id: 'a', projekt: 'x', hintergrund: { text: 'Bash: npm test', anzahl: 1 } })
+  expect(lageVon(hinten, JETZT, 900_000, stumm)).toBe('ruhig')
+  expect(zustandVon(hinten, 'ruhig', JETZT, true)).toBe('ruhig gestellt · still seit 1 min · im Hintergrund: Bash: npm test')
+  const zeilen = ordnen([h, arbeitet], JETZT, 900_000, stumm)
+  expect(zeilen.map(z => z.gestellt)).toEqual([false, true])
+  expect(kopfVon(zeilen)).toBe('2 Sitzungen · 1 arbeitet')
+})
+
+// ---- Projekte (seit 0.3.0) ---------------------------------------------------------------
+
+const PROJEKTE = `${ORDNER}/projekte.json`
+const projekteDatei = (projekte: unknown) => ({ text: JSON.stringify({ v: 1, projekte }), mtimeMs: JETZT - 3_600_000 })
+type Testmotor = Parameters<Extract<Parameters<typeof test>[1], (...a: any) => any>>[0]
+const befehl = ($: Testmotor, args: string) =>
+  $.command.run({
+    command: 'sitzungsradar',
+    args,
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 200 },
+  })
+
+test('projekte.json: Liste, Fehler und Hinweise', () => {
+  expect(
+    projekteAus(
+      JSON.stringify({
+        projekte: [
+          {
+            name: ' Kundenportal ',
+            status: 'Pilot',
+            bis: '2027-01-25',
+            stand: 'Anmeldung steht,\n Zahlung fehlt',
+            merkmale: ['portal-web', 'ab', 7],
+            id: '0A1B2C3D-0000',
+          },
+        ],
+      }),
+    ),
+  ).toEqual({
+    projekte: [
+      {
+        name: 'Kundenportal',
+        status: 'Pilot',
+        stand: 'Anmeldung steht, Zahlung fehlt',
+        bis: '2027-01-25',
+        merkmale: ['portal-web'],
+        id: '0a1b2c3d-0000',
+      },
+    ],
+  })
+  // Gleich die Liste geht auch.
+  expect(projekteAus('[{"name": "Rechnungslauf"}]')).toEqual({ projekte: [{ name: 'Rechnungslauf' }] })
+  expect(projekteAus('{')).toEqual({ projekte: [], fehler: 'projekte.json ist kein gültiges JSON.' })
+  expect(projekteAus('{"liste": []}')).toEqual({
+    projekte: [],
+    fehler: 'projekte.json: erwartet {"projekte": [{"name": "…"}]}.',
+  })
+  expect(projekteAus('[{"name": "Kundenportal", "bis": "2027-02-30"}, {"name": "kundenportal"}, {}, 3]')).toEqual({
+    projekte: [{ name: 'Kundenportal' }],
+    fehler: 'projekte.json: „Kundenportal“: Frist „2027-02-30“ ist kein Datum (JJJJ-MM-TT); 3 Einträge ohne Namen oder doppelt.',
+  })
+})
+
+test('Frist in Worten, nach Kalendertagen', () => {
+  // JETZT ist der 15.01.2027.
+  expect(fristVon('2027-01-25', JETZT)).toEqual({ text: 'noch 10 Tage (bis 25.01.)' })
+  expect(fristVon('2027-01-18', JETZT)).toEqual({ text: 'noch 3 Tage (bis 18.01.)', farbe: 'warning' })
+  expect(fristVon('2027-01-16', JETZT)).toEqual({ text: 'Frist morgen (16.01.)', farbe: 'warning' })
+  expect(fristVon('2027-01-15', JETZT)).toEqual({ text: 'Frist heute (15.01.)', farbe: 'warning' })
+  expect(fristVon('2027-01-14', JETZT)).toEqual({ text: 'Frist seit 1 Tag vorbei (14.01.)', farbe: 'error' })
+  expect(fristVon('2026-12-21', JETZT)).toEqual({ text: 'Frist seit 25 Tagen vorbei (21.12.2026)', farbe: 'error' })
+  expect(fristVon('2026-12-21', new Date(2026, 11, 8, 10, 0).getTime())).toEqual({ text: 'noch 13 Tage (bis 21.12.)' })
+  expect(fristVon('2027-13-01', JETZT)).toBe(undefined)
+  expect(fristVon(undefined, JETZT)).toBe(undefined)
+})
+
+test('Projektname aus dem Systemprompt', () => {
+  expect(
+    projektAusPrompt([
+      { text: 'Du bist ein Helfer.' },
+      { text: 'Vorher.\nThis session is attached to the Project **"Kundenportal"**. Its files are …' },
+    ]),
+  ).toBe('Kundenportal')
+  expect(projektAusPrompt([{ text: 'This session is attached to the Project **""**.' }])).toBe(undefined)
+  expect(projektAusPrompt([{ text: 7 }, { text: 'nichts' }])).toBe(undefined)
+  expect(projektAusPrompt(undefined)).toBe(undefined)
+})
+
+test('Zuordnung: von Hand, dann Claude-Projekt, dann Merkmale', () => {
+  const defs = [
+    { name: 'Kundenportal', merkmale: ['portal-web'], id: '0a1b2c3d-0000' },
+    { name: 'Rechnungslauf', merkmale: ['billing'] },
+  ]
+  const von = (teil: Partial<Herzschlag>) => {
+    const p = projektVonSitzung(schlag({ id: 'a', projekt: 'website', ...teil }), defs)
+    return p && `${p.name} (${p.wie}${p.def ? '' : ', unbekannt'})`
+  }
+  expect(von({ zuordnung: 'rechnungslauf', claudeProjekt: { name: 'Kundenportal' } })).toBe('Rechnungslauf (hand)')
+  expect(von({ zuordnung: 'Lagerapp' })).toBe('Lagerapp (hand, unbekannt)')
+  expect(von({ zuordnung: '-', projekt: 'portal-web', claudeProjekt: { name: 'Kundenportal' } })).toBe(undefined)
+  expect(von({ claudeProjekt: { id: '0A1B2C3D-0000' } })).toBe('Kundenportal (claude)')
+  expect(von({ claudeProjekt: { name: 'KUNDENPORTAL' }, projekt: 'billing' })).toBe('Kundenportal (claude)')
+  expect(von({ claudeProjekt: { name: 'Forschung' } })).toBe('Forschung (claude, unbekannt)')
+  expect(von({ claudeProjekt: { id: 'ffffffff-1111' } })).toBe('Claude-Projekt ffffffff (claude, unbekannt)')
+  expect(von({ projekt: 'portal-web' })).toBe('Kundenportal (merkmal)')
+  expect(von({ titel: 'Billing-Fehler beheben' })).toBe('Rechnungslauf (merkmal)')
+  expect(von({ zweig: 'rechnungslauf-fix' })).toBe('Rechnungslauf (merkmal)')
+  expect(von({})).toBe(undefined)
+  expect(projektVonSitzung(schlag({ id: 'a', projekt: 'portal-web' }))).toBe(undefined)
+})
+
+test('Umbrechen nach Wörtern, höchstens n Zeilen', () => {
+  expect(umbrechen('eins zwei drei vier fuenf', 14, 2)).toEqual(['  eins zwei', '  drei vier f…'])
+  expect(umbrechen('kurz', 14, 2)).toEqual(['  kurz'])
+})
+
+test('das Panel zeigt PROJEKTE mit Status, Frist, Stand und Sitzungen', async ($, on) => {
+  welt(on, {
+    [PROJEKTE]: projekteDatei([
+      {
+        name: 'Kundenportal',
+        status: 'Pilot',
+        bis: '2027-01-25',
+        stand: 'Anmeldung steht, Zahlung fehlt',
+        merkmale: ['portal-web'],
+      },
+      { name: 'Rechnungslauf', status: 'ruht' },
+    ]),
+    [`${ORDNER}/a.json`]: datei(
+      schlag({
+        id: 'a',
+        projekt: 'portal-web',
+        status: 'arbeitet',
+        statusSeit: JETZT - 125_000,
+        werkzeug: { name: 'Bash', seit: JETZT - 5_000, anzahl: 1 },
+      }),
+    ),
+    [`${ORDNER}/b.json`]: datei(schlag({ id: 'b', projekt: 'lager-app', claudeProjekt: { name: 'Forschung' } })),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Sitzungen ·/ }))?.text).toBe('3 Sitzungen · 2 warten · 1 arbeitet')
+  expect(Boolean(await ui.find({ type: 'Text', text: /^PROJEKTE$/ }))).toBe(true)
+  expect(Boolean(await ui.find({ type: 'Text', text: /^SITZUNGEN$/ }))).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /▸ Kundenportal/ }))?.text).toBe('▸ Kundenportal · Pilot')
+  expect((await ui.find({ type: 'Text', text: /noch 10 Tage/ }))?.text).toBe(
+    '  noch 10 Tage (bis 25.01.) · 1 Sitzung · 1 arbeitet',
+  )
+  expect((await ui.find({ type: 'Text', text: /Zahlung/ }))?.text).toBe('  Anmeldung steht, Zahlung fehlt')
+  expect((await ui.find({ type: 'Text', text: /▸ Rechnungslauf/ }))?.text).toBe('▸ Rechnungslauf · ruht')
+  expect((await ui.find({ type: 'Text', text: /keine Sitzung auf/ }))?.text).toBe('  keine Sitzung auf diesem Mac')
+  // Ein Claude-Projekt, das projekte.json nicht kennt, steht trotzdem da.
+  expect((await ui.find({ type: 'Text', text: /▸ Forschung$/ }))?.text).toBe('▸ Forschung')
+  expect((await ui.find({ type: 'Text', text: /arbeitet seit/ }))?.text).toBe(
+    '  arbeitet seit 2 min · Bash · ▸ Kundenportal',
+  )
+  expect((await ui.find({ type: 'Text', text: /radar-test/ }))?.text).toBe('○ website › radar-test  (diese Sitzung)')
+  await ui.unmount()
+
+  const r = await befehl($, '')
+  expect(r.text).toContain(
+    [
+      'Projekte:',
+      '▸ Kundenportal · Pilot · noch 10 Tage (bis 25.01.) · 1 Sitzung · 1 arbeitet',
+      '   Stand: Anmeldung steht, Zahlung fehlt',
+      '▸ Rechnungslauf · ruht · keine Sitzung auf diesem Mac',
+      '▸ Forschung · 1 Sitzung · 1 wartet',
+      '',
+      'Sitzungen:',
+    ].join('\n'),
+  )
+  expect(r.text).toContain('● portal-web: arbeitet seit 2 min · Bash · ▸ Kundenportal')
+})
+
+test('eine kaputte projekte.json meldet sich, die Sitzungen bleiben', async ($, on) => {
+  welt(on, {
+    [PROJEKTE]: { text: '{"projekte": [', mtimeMs: JETZT },
+    [`${ORDNER}/a.json`]: datei(schlag({ id: 'a', projekt: 'shop-relaunch' })),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /JSON/ }))?.text).toBe('projekte.json ist kein gültiges JSON.')
+  expect(Boolean(await ui.find({ type: 'Text', text: /^PROJEKTE$/ }))).toBe(false)
+  expect((await ui.find({ type: 'Text', text: /shop-relaunch/ }))?.text).toBe('○ shop-relaunch')
+  await ui.unmount()
+  expect((await befehl($, '')).text).toContain('! projekte.json ist kein gültiges JSON.')
+})
+
+test('/sitzungsradar projekt ordnet diese Sitzung zu, „-“ keinem, ohne Namen wieder automatisch', async ($, on) => {
+  const { dateien } = welt(on, {
+    [PROJEKTE]: projekteDatei([{ name: 'Kundenportal', merkmale: ['website'] }]),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  // Das Merkmal „website“ passt auf das Repo dieser Sitzung.
+  expect((await befehl($, '')).text).toContain('(diese Sitzung): wartet auf dich seit 0 s · ▸ Kundenportal')
+
+  expect((await befehl($, 'projekt -')).text).toBe(
+    'Diese Sitzung zählt jetzt zu keinem Projekt. „/sitzungsradar projekt“ ohne Namen hebt das auf.',
+  )
+  expect(eigenVon(dateien).zuordnung).toBe('-')
+  expect((await befehl($, '')).text).not.toContain('· ▸ Kundenportal')
+
+  expect((await befehl($, 'Projekt  Lagerapp')).text).toBe(
+    `Diese Sitzung zählt jetzt zu ▸ Lagerapp. projekte.json kennt das Projekt noch nicht; Status, Frist und Stand trägst du dort ein (${PROJEKTE}). Bekannt: Kundenportal.`,
+  )
+  expect(eigenVon(dateien).zuordnung).toBe('Lagerapp')
+  expect((await befehl($, '')).text).toContain('▸ Lagerapp · 1 Sitzung · 1 wartet')
+
+  expect((await befehl($, 'projekt kundenPORTAL')).text).toBe('Diese Sitzung zählt jetzt zu ▸ Kundenportal.')
+  expect(eigenVon(dateien).zuordnung).toBe('Kundenportal')
+
+  expect((await befehl($, 'projekt !!')).text).toBe('„!!“ ist kein Projektname. Bekannt: Kundenportal.')
+  expect(eigenVon(dateien).zuordnung).toBe('Kundenportal')
+
+  expect((await befehl($, 'projekt')).text).toBe('Diese Sitzung zählt wieder automatisch, gerade zu ▸ Kundenportal.')
+  expect(eigenVon(dateien).zuordnung).toBe(undefined)
+})
+
+test('die Zuordnung übersteht das Wiederöffnen', async ($, on) => {
+  const { dateien } = welt(on, {
+    [`${ORDNER}/eigen.json`]: datei(
+      schlag({ id: 'eigen', projekt: 'website', zuordnung: 'Kundenportal', claudeProjekt: { name: 'Forschung' } }),
+    ),
+  })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).zuordnung).toBe('Kundenportal')
+  expect(eigenVon(dateien).claudeProjekt).toEqual({ name: 'Forschung' })
+})
+
+test('Claude-Projekt: Kennung aus der Umgebung, Name aus dem Systemprompt', async ($, on) => {
+  const { dateien } = welt(
+    on,
+    { [PROJEKTE]: projekteDatei([{ name: 'Kundenportal', status: 'Pilot', id: '0a1b2c3d-0000' }]) },
+    { CLAUDE_PROJECT_UUID: '0A1B2C3D-0000' },
+  )
+  on('prompt.compose', () => ({
+    sections: [
+      { id: 'kern', text: 'Du bist ein Helfer.', scope: 'session' as const },
+      { id: 'projekt', text: 'This session is attached to the Project **"Kundenportal (alt)"**.', scope: 'session' as const },
+    ],
+  }))
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).claudeProjekt).toEqual({ id: '0a1b2c3d-0000' })
+
+  const r = await $.prompt.compose({
+    tools: [],
+    model: 'claude-opus-5-5',
+    promptModel: 'claude-opus-5-5',
+    outputStyle: null,
+    traits: [],
+    surfaces: ['desktop'],
+  })
+  expect(r.sections.length).toBe(2)
+  await bis(() => eigenVon(dateien).claudeProjekt?.name !== undefined)
+  expect(eigenVon(dateien).claudeProjekt).toEqual({ id: '0a1b2c3d-0000', name: 'Kundenportal (alt)' })
+
+  // Die Kennung passt zu projekte.json, der Name dort gilt.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /▸ Kundenportal/ }))?.text).toBe('▸ Kundenportal · Pilot')
+  expect((await ui.find({ type: 'Text', text: /wartet auf dich/ }))?.text).toBe(
+    '  wartet auf dich seit 0 s · ▸ Kundenportal · opus-5-5',
+  )
+  await ui.unmount()
+})
+
+test('eine Kennung, die keine ist, zählt nicht', async ($, on) => {
+  const { dateien } = welt(on, {}, { CLAUDE_PROJECT_UUID: '../../etc' })
+  await $.session.start({ cwd: '/h/code/website', surface: 'desktop', isInteractive: true })
+  expect(eigenVon(dateien).claudeProjekt).toBe(undefined)
 })
