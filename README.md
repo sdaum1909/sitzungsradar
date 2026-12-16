@@ -372,4 +372,4 @@ access (`network.hosts` is empty) and makes no model calls.
 
 ## Lizenz
 
-MIT, siehe [LICENSE](LICENSE). © 2026 1000deals.de GmbH · [BuildMySoftware](https://buildmysoftware.de)
+MIT, siehe [LICENSE](LICENSE). © 2026 Xolutions GmbH · [BuildMySoftware](https://buildmysoftware.de)
